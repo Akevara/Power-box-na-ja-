@@ -24,9 +24,9 @@
  are connected the DC pin must sit at a stable voltage and the ACS712 zero near
  ~2.5 V (5 V supply) or ~1.65 V (with a 2:1 divider) - otherwise check VCC/GND.
 
- Boot state (same as the upstream sketch): Output 1 released (DC off),
- Output 2 released -> master power LIVE. Switch state is not persisted, so a
- reboot or power cut comes back with AC live and the DC switch off.
+ Boot state: Output 1 released (DC off), Output 2 driven so the master is CUT.
+ Switch state is not persisted, so a reboot or power cut always comes back with
+ the box OFF (master cut, DC off) until it is switched on from the UI.
 
 -------------------------------------------------------------------------------
  1) PIN MAP (same as the repo)
@@ -89,20 +89,30 @@
        Repo ratio (R1 + R2) / R2 = 5.0  (e.g. R1 = 40k, R2 = 10k)
        Add a 0.1 uF capacitor from the node to GND for noise.
        +BATT MUST be taken from the battery side of the Output 1 relay
-       contact. If the divider sits on the load side instead, it reads ~0.7 V
-       (floating ADC pin -> bat = -1) whenever the DC circuit is switched off,
-       so the battery % disappears with the load.
+       contact, so the divider reads the pack all the time (the box measures
+       DC continuously). The firmware still only recomputes the battery % while
+       the master relay is live: with the box switched off the UI keeps the
+       last value from a live run (stored in NVS, so it also survives a reboot)
+       until it is switched on again.
 
- Current - ACS712 :
+ Current - ACS712-30A :
        VCC -> 5 V, GND -> GND, OUT -> GPIO 32
-       Repo default sensitivity: 0.185 V/A (ACS712-05B, 5 A version).
+       On this box the sensor is fitted on the BATTERY/DC wire, so the UI
+       shows DC current. The firmware also computes the AC RMS component and
+       exposes it as amp_ac on /api/sensors; set ACS_ON_DC_WIRE = false if the
+       sensor is moved to the AC load wire.
+       Fitted sensor: ACS712-30A (ACS712ELCTR-30A), 0.066 V/A at 5.0 V.
        The ACS712 is ratiometric: zero = VCC/2 and sensitivity scales with
-       VCC. At a sagging 4.2 V rail the real sensitivity is ~0.155 V/A, so
-       0.185 makes the reading ~16 % low. Measure VCC at the module and use
-       0.185 * VCC / 5.0 if the supply cannot be fixed.
+       VCC. The firmware derives it from ACS_VCC (default 5.00 V) and
+       ACS_OUTPUT_DIVIDER (default 1.0 = OUT wired straight to GPIO32).
+       Direct connection: zero ~2.5 V and the ESP32 ADC tops out near 3.1 V,
+       so only about 9 A of the 30 A range is usable; at 30 A the output
+       would be 4.48 V, over the ESP32 limit. Fit a 2:1 divider
+       (10k series + 10k to GND, 100nF at the ADC pin), set
+       ACS_OUTPUT_DIVIDER = 0.5, and sensitivity becomes 0.033 V/A; the full
+       30 A range then stays under 2.25 V.
        The ACS712 zero point (no load) is auto-calibrated at startup, so make
        sure no current flows while the board boots.
-       If the output can exceed 3.3 V, add a divider before the pin.
 
  ADC setup (same as the repo):
        analogReadResolution(12);
@@ -117,13 +127,15 @@
    ZMPT_CALIBRATION   696.0   AC scale (220.9 V real / 0.3174 V raw RMS)
    DC_DIVIDER_RATIO   5.00    (R1 + R2) / R2
    DC_OFFSET          0.00    small DC correction
-   BATT_EMPTY_V       9.00    3S Li-ion BMS cutoff, 0 %
-   BATT_FULL_V        12.60   3S Li-ion full charge, 100 %
-                               (BATT_CURVE[] holds the piecewise resting curve)
-   ACS_SENSITIVITY    0.185   V/A   (5A board; 20A = 0.100, 30A = 0.066)
+   BATT_EMPTY_V       11.12   3S Li-ion, 0 % (measured at rest)
+   BATT_FULL_V        12.24   3S Li-ion, 100 % (measured at rest)
+                               (BATT_CURVE[] is a straight line between them)
+   ACS_SENSITIVITY    0.066   V/A   (ACS712-30A @ 5.0 V; 0.033 with a 2:1
+                                      divider, i.e. ACS_OUTPUT_DIVIDER = 0.5)
 
-   Note: the repo has NO DC current sensor. Only AC current is measured
-   (ACS712 on GPIO 32). There is no SCT-013. GPIO 33 is now used for Output 2.
+   Note: one ACS712 can only measure the one wire it is fitted to. Here it is
+   on the battery/DC wire (amp_dc). An AC reading needs a second sensor on
+   another ADC1 pin. There is no SCT-013. GPIO 33 is used for Output 2.
 
 -------------------------------------------------------------------------------
  5) PINS TO AVOID

@@ -94,6 +94,27 @@
     .topbar-btn{ padding:8px; border-radius:9px; }
   }
 
+  /* ── Network status banner ───────────── */
+  .net-banner{
+    display:flex; align-items:center; gap:10px;
+    margin:-8px 0 18px;
+    padding:10px 14px;
+    border:1px solid color-mix(in oklch, var(--warn) 40%, var(--border));
+    background: color-mix(in oklch, var(--warn) 12%, var(--surface));
+    border-radius: var(--radius);
+    font-size:13px; letter-spacing:0.01em;
+  }
+  .net-banner[hidden]{ display:none; }
+  .net-banner .net-banner-dot{
+    width:8px; height:8px; border-radius:50%;
+    background: var(--warn); flex:none;
+  }
+  .net-banner .btn-mini{ margin-left:auto; flex:none; }
+  @media (max-width: 520px){
+    .net-banner{ flex-wrap:wrap; }
+    .net-banner .btn-mini{ margin-left:0; }
+  }
+
   /* ── Settings Modal ─────────────────── */
   .modal-backdrop{
     position:fixed; inset:0; z-index:980;
@@ -268,6 +289,26 @@
   }
   .btn-primary:hover{ background: color-mix(in oklch, var(--accent) 95%, var(--bg)); }
   .btn-primary:active, .btn-secondary:active{ transform: translateY(1px); }
+  .btn-secondary.danger{
+    color: color-mix(in oklch, var(--accent) 80%, var(--fg));
+    border-color: color-mix(in oklch, var(--accent) 35%, var(--border));
+  }
+  .btn-secondary.danger:hover{
+    color: var(--accent);
+    border-color: color-mix(in oklch, var(--accent) 70%, var(--border));
+  }
+  .wifi-lastok{
+    display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+    font-size:12px; color: var(--muted);
+    padding:2px 2px 12px;
+  }
+  .wifi-lastok[hidden]{ display:none; }
+  .wifi-lastok b{ color: var(--fg); font-weight:600; }
+  .wifi-actions{
+    display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+    margin-top:4px;
+  }
+  .wifi-actions .btn-secondary{ font-size:12.5px; padding:8px 12px; }
 
   /* ── Layout ─────────────────────────── */
   .layout{
@@ -738,6 +779,13 @@
     </button>
   </header>
 
+  <!-- แบนเนอร์เตือนสถานะเน็ต (ขึ้นเฉพาะเมื่อยังต่อ Wi-Fi ปลายทางไม่ได้) -->
+  <div class="net-banner" id="net-banner" hidden>
+    <span class="net-banner-dot" aria-hidden="true"></span>
+    <span id="net-banner-text">ยังไม่ได้ตั้งค่า Wi-Fi</span>
+    <button type="button" class="btn-mini" id="net-banner-btn">ตั้งค่า Wi-Fi</button>
+  </div>
+
   <main class="layout">
 
     <!-- ── คอลัมน์ซ้าย: ควบคุมไฟ + ค่าสถานะ ── -->
@@ -923,6 +971,12 @@
             <button type="button" class="btn-mini" id="wifi-scan-btn">สแกนหา Wi-Fi</button>
           </div>
 
+          <div class="wifi-lastok" id="wifi-lastok" hidden>
+            <span>เน็ตล่าสุดที่ใช้ได้:</span>
+            <b class="mono" id="wifi-lastok-ssid">—</b>
+            <span id="wifi-retry-hint"></span>
+          </div>
+
           <div class="wifi-scan-list" id="wifi-scan-list" hidden></div>
 
           <div class="form-group">
@@ -956,6 +1010,11 @@
               </button>
             </div>
           </div>
+
+          <div class="wifi-actions">
+            <button type="button" class="btn-secondary" id="wifi-reconnect-btn">ลองเชื่อมต่อใหม่</button>
+            <button type="button" class="btn-secondary danger" id="wifi-forget-btn">ลืมเครือข่ายนี้</button>
+          </div>
         </div>
 
         <!-- แท็บ 2: ตั้งค่า AI API -->
@@ -971,7 +1030,7 @@
           <div class="form-group">
             <label class="form-label" for="cfg-api-key">
               <span>API Key</span>
-              <span class="form-hint">เก็บไว้ในเครื่อง (LocalStorage)</span>
+              <span class="form-hint">เก็บไว้ในกล่อง PowerBox (NVS)</span>
             </label>
             <div class="input-wrap">
               <input type="password" class="form-input mono has-btn" id="cfg-api-key" placeholder="ใส่ API Key (เช่น tm_... หรือ sk-...)" autocomplete="new-password">

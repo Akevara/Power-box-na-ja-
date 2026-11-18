@@ -56,13 +56,16 @@ also available at the board's LAN IP and at <http://powerbox.local>.
 | GET | `/` | Web UI |
 | GET | `/powerbox-control.js` | Client logic (handles `?v=` query) |
 | POST | `/api/chat` | Proxies the request body to `AI_BASE_URL` with `Authorization: Bearer <key>` |
-| POST | `/api/settings` | Stores Wi-Fi + AI settings in NVS and joins the Wi-Fi. Rejects an empty SSID with HTTP 400 so saved credentials are never wiped. Also accepts `apPassword` (8–63 chars; blank = keep). Returns `{"ok":true,"wifi_changed":<bool>,"ap_restart":<bool>}` |
-| GET | `/api/status` | Real state: `sta_up`, `sta_ssid` (only when connected), `sta_ip`, `rssi`, `configured`, `target_ssid`, `ap_ip`, free heap, relay state `master` / `dc`, plus sharing state `napt`, `clients`, `upstream_dns` |
+| POST | `/api/settings` | Stores Wi-Fi + AI settings in NVS and joins the Wi-Fi. Rejects an empty SSID with HTTP 400 so saved credentials are never wiped. Also accepts `apPassword` (8–63 chars; blank = keep). Blank `password` / `API_KEY` keeps the stored value (the browser never gets them back); `clearApiKey:true` removes the key. `reconnect:true` forces a join attempt even when nothing changed. Returns `{"ok":true,"wifi_changed":<bool>,"ap_restart":<bool>}` |
+| GET | `/api/settings` | Non-secret settings from NVS: `ssid`, `api_url`, `api_model`, plus `has_pass` / `has_api_key` / `ap_pass_set` flags. Passwords and keys are never returned |
+| GET | `/api/status` | Real state: `sta_up`, `sta_ssid` (only when connected), `sta_ip`, `rssi`, `configured`, `target_ssid`, `last_ok_ssid`, `retry_in_s`, `retry_paused`, `last_reason`, `sta_channel`, `ap_ip`, free heap, relay state `master` / `dc`, plus sharing state `napt`, `clients`, `upstream_dns` |
 | GET | `/api/power` | Current relay state: `{"ok":true,"master":<bool>,"dc":<bool>,"out1":<bool>,"out2":<bool>}` |
-| GET | `/api/sensors` | Real ADC readings (`ac_v`, `dc_v`, `amp`, `bat`) plus raw mV (min/max/avg/pp per pin) and the active calibration factors — open this from a phone while tuning |
+| GET | `/api/sensors` | Real ADC readings (`ac_v`, `dc_v`, `amp`, `amp_ac`, `amp_dc`, `bat`) plus raw mV (min/max/avg/pp per pin) and the active calibration factors — open this from a phone while tuning. `amp` follows `ACS_ON_DC_WIRE` (true on this box) |
 | GET/POST | `/api/sensors/recal` | Re-measures the ACS712 zero point and returns `{"ok":true,"acs_zero_v":<float>}`. GET is accepted so it can be triggered from a phone browser. The zero is the mean of ~400 ms of samples, so an *AC* load running during calibration averages out and does not skew it |
 | POST | `/api/power` | Body `{"master":<bool>,"dc":<bool>}` (either or both) → drives the relays, returns the new state. HTTP 400 if neither field is present |
 | GET | `/api/wifi/scan` | Returns `[{ssid,rssi,sec}]`; HTTP 500 + `{"error":...}` if the scan fails (no silent empty list) |
+| POST | `/api/wifi/reconnect` | Joins the saved network now (works even while an AP client is connected) |
+| POST | `/api/wifi/forget` | Clears the saved uplink and stops retrying; the setup AP keeps running |
 
 Android/iOS/Windows captive-portal probes (`/generate_204`, `/hotspot-detect.html`,
 `/connecttest.txt`, `/ncsi.txt`) redirect to `http://192.168.4.1/`.
@@ -100,6 +103,20 @@ embedded UI. The sketch currently uses ~1.24 MB.
 - The UI's own `DEFAULT_AI_CONFIG` in `powerbox-control.js` still contains a
   plaintext API key. Because it is in the repo, treat it as leaked and rotate it.
 - The setup AP and home Wi-Fi run in `WIFI_AP_STA` mode at the same time.
+- **AP stays joinable while the uplink is missing:** the core's own
+  auto-reconnect is disabled and retries are driven by `loop()` only. Retries
+  pause completely while an AP client is connected (`softAPgetStationNum() > 0`),
+  because a join scans every channel on the single radio and makes the AP
+  unreachable for a second or two. Once a channel/BSSID has been learned, later
+  attempts connect straight to it without scanning. Backoff is 10 s → 5 min.
+- **Last known-good network:** the SSID/password that actually connected is kept
+  in NVS (`okSsid`/`okPass`). After three failed attempts on the newly saved
+  network, the box tries that one instead, so a typo does not lock it out. The
+  UI's "forget network" button clears both.
+- **Settings live on the ESP32, not in the browser.** NVS is the only store for
+  Wi-Fi, the API key, the API URL and the model. `GET /api/settings` returns the
+  non-secret fields plus `has_pass` / `has_api_key` flags; passwords and keys are
+  never sent back to the browser, and the form shows "blank = keep existing".
 - **Internet sharing (AP → STA NAT):** always on whenever the uplink is up. The
   board runs lwIP NAPT (`WiFi.AP.enableNAPT`) so devices on `PowerBox_AP` get
   internet through the home Wi-Fi. The DHCP server hands out the uplink's DNS
@@ -114,11 +131,12 @@ embedded UI. The sketch currently uses ~1.24 MB.
     to toggle their Wi-Fi once to pick up the new DNS.
 - **Power control (real relays):** Output 1 = GPIO 27 (DC circuit), Output 2 =
   GPIO 33 (master shut-off). Both are `OUTPUT_OPEN_DRAIN` and active-LOW. Output
-  2 is inverted: logical ON energises the coil and **cuts** power, so the boot
-  default (`out1` off, `out2` off) leaves the master **live** — same as the
-  upstream sketch. Switch state is not persisted, so every reboot/power cut
-  starts with master ON and DC OFF. The UI drives it through `/api/power` and
-  syncs back from `/api/status` every 5 s.
+  2 is inverted, so `applyPower()` drives the coil the opposite way. Boot state
+  is master **OFF** (power cut) and DC off: `applyPower(false, false)` runs at
+  the end of the relay init, so a reboot or power cut never energises the load
+  by itself. Switch state is not persisted, so every boot starts with the box
+  off until it is switched on from the UI. The UI drives it through
+  `/api/power` and syncs back from `/api/status` every 5 s.
 - The AP password is configurable from the UI (8–63 chars). Changing it restarts
   the AP ~2.5 s after the save response, so connected devices must rejoin.
 - The Wi-Fi settings UI shows only real data: the status bar and the top-bar

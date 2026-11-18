@@ -62,8 +62,10 @@ const bool OUTPUT1_ON_ENERGISES = true;
 const bool OUTPUT2_ON_ENERGISES = false;  // master ON cuts power
 
 const uint32_t SERIAL_BAUD = 115200;
-const unsigned long STA_RETRY_MIN_MS = 5000;
-const unsigned long STA_RETRY_MAX_MS = 60000;
+const unsigned long STA_RETRY_MIN_MS = 10000;
+const unsigned long STA_RETRY_MAX_MS = 300000;  // 5 min: an absent network must not
+                                                // keep scanning and starving the AP
+const unsigned long STA_JOIN_TIMEOUT_MS = 15000; // one join attempt is "in flight"
 const unsigned long AI_TIMEOUT_MS = 45000;
 
 /* ── Analog sensors (see PINOUT.txt) ─────────────────────────────────── */
@@ -79,26 +81,41 @@ const float ZMPT_CALIBRATION = 696.0f; // AC scale: ADC RMS -> mains RMS
                                        // (tuned 220.9 V real / 0.3174 V raw)
 const float DC_DIVIDER_RATIO = 5.00f;  // (R1 + R2) / R2
 const float DC_OFFSET = 0.00f;         // small correction, in volts
-const float ACS_SENSITIVITY = 0.185f;  // 5A=0.185, 20A=0.100, 30A=0.066 V/A
-// Battery % for a 3S Li-ion pack (12.6 V full, 9.0 V BMS cutoff), the pack
-// fitted to this box (12 V, 25 A BMS, 2500 mAh). Li-ion sits on a nearly flat
-// 3.7-3.9 V/cell plateau, so a straight empty/full line reads far too high in
-// the middle; the table below follows the resting-voltage curve instead.
-// Under a heavy load the pack sags and the % drops early (no DC current
-// sensor exists to compensate). Readings under 2 V are treated as a wiring
-// fault (bat = -1), not as a 0 % battery.
+// ACS712-30A (ACS712ELCTR-30A): 0.066 V/A at 5.0 V, ratiometric.
+// ACS_VCC is the measured supply at the module, ACS_OUTPUT_DIVIDER is the
+// divider ratio at the ADC pin (1.0 = OUT wired straight to GPIO32, 0.5 =
+// 10k/10k 2:1 divider). A 30 A sensor cannot use its full range directly:
+// zero is VCC/2 (~2.5 V) and the ESP32 ADC tops out near 3.1 V, so a direct
+// connection saturates around 9 A. With a 2:1 divider the full 30 A range
+// stays under 2.25 V and ACS_SENSITIVITY becomes 0.033 V/A.
+const float ACS_VCC = 5.00f;
+const float ACS_OUTPUT_DIVIDER = 1.0f;
+const float ACS_SENSITIVITY =
+    0.066f * (ACS_VCC / 5.0f) * ACS_OUTPUT_DIVIDER;
+// The ACS712 on this box is fitted on the battery/DC wire, so the UI shows the
+// DC component. Set false if the sensor is moved to the AC load wire instead.
+const bool ACS_ON_DC_WIRE = true;
+// Battery % for the 3S Li-ion pack fitted to this box (12 V, 25 A BMS,
+// 2500 mAh). Endpoints measured at rest with a multimeter: 12.24 V = 100 %
+// (full), 11.12 V = 0 % (stop drawing power; the BMS cuts off lower). A
+// straight line between those two measured values is used on purpose.
+// The DC rail is measured continuously, but the % is only recomputed while the
+// master relay is live (see sampleSensors): when the box is switched off the
+// UI keeps the last value taken during a live run, and that value is stored in
+// NVS so it survives a reboot. Under a heavy load the pack sags and the % drops
+// early (no DC current sensor exists to compensate). Readings under 2 V are
+// treated as a wiring fault (bat = -1), not as 0 %.
 const bool BATT_PERCENT_ENABLED = true;
-const float BATT_EMPTY_V = 9.00f;
-const float BATT_FULL_V = 12.60f;
+const float BATT_EMPTY_V = 11.12f;
+const float BATT_FULL_V = 12.24f;
 
 struct BattPoint {
   float volts;
   uint8_t pct;
 };
 const BattPoint BATT_CURVE[] = {
-    {BATT_FULL_V, 100}, {12.30f, 90}, {12.00f, 80}, {11.76f, 70},
-    {11.55f, 60},       {11.40f, 50}, {11.25f, 40}, {11.10f, 30},
-    {10.95f, 20},       {10.50f, 10}, {BATT_EMPTY_V, 0},
+    {BATT_FULL_V, 100},
+    {BATT_EMPTY_V, 0},
 };
 // -------------------------------------------------------------------------
 
@@ -115,6 +132,8 @@ struct Config {
   String apiUrl;
   String apiModel;
   String apPass;
+  String okSsid;   // last network that actually connected (fallback target)
+  String okPass;
 } cfg;
 
 bool staAnnounced = false;
@@ -122,9 +141,28 @@ unsigned long lastWifiRetry = 0;
 unsigned long staRetryDelay = STA_RETRY_MIN_MS;
 bool everConnected = false;
 
+// Join state machine. The retry decision uses these flags instead of
+// WiFi.status(), whose values differ between core versions while a join is
+// still in progress.
+unsigned long staJoinStartedAt = 0;
+uint8_t staFailCount = 0;
+bool fallbackActive = false;   // currently trying cfg.okSsid instead of cfg.ssid
+uint8_t staChannel = 0;        // uplink channel, cached to skip full scans
+uint8_t staBssid[6] = {0};
+bool staBssidValid = false;
+int lastDisconnectReason = 0;
+bool saveOkPending = false;    // NVS write requested from the event callback
+
+// Defined with the Wi-Fi helpers further down; the HTTP handlers need them.
+uint8_t apChannel();
+const String &joinSsid();
+const String &joinPass();
+void startStaJoin(bool useCache);
+
 // Logical output state: true = relay commanded on. Output 2 is inverted in
 // hardware, so output2State == false means the master relay is energised and
-// power flows. Boot defaults follow the upstream sketch: master ON, DC off.
+// power flows. Boot defaults: master OFF (box dead until switched on from the
+// UI), DC off.
 bool output1State = false;
 bool output2State = false;
 
@@ -137,8 +175,11 @@ unsigned long lastShareTry = 0;
 // Measured values (updated by sampleSensors())
 float acVolts = 0.0f;
 float dcVolts = 0.0f;
-float amps = 0.0f;
-int battPct = -1;              // -1 = not configured (unknown chemistry)
+float amps = 0.0f;             // value shown by the UI (see ACS_ON_DC_WIRE)
+float ampsAc = 0.0f;           // AC RMS component
+float ampsDc = 0.0f;           // DC component (signed)
+int battPct = -1;              // held value shown by the UI (-1 = unknown)
+int battPctLive = -1;          // raw % from the current DC reading (debug)
 float acsZeroVolts = 1.65f;    // ACS712 zero point, calibrated at boot
 bool sensorReadOk = false;
 
@@ -164,6 +205,8 @@ void loadConfig() {
   cfg.apiUrl   = prefs.getString("apiUrl", DEFAULT_API_URL);
   cfg.apiModel = prefs.getString("apiModel", DEFAULT_API_MODEL);
   cfg.apPass   = prefs.getString("apPass", AP_DEFAULT_PASSWORD);
+  cfg.okSsid   = prefs.getString("okSsid", "");
+  cfg.okPass   = prefs.getString("okPass", "");
   prefs.end();
 
   if (cfg.apiUrl.isEmpty())   cfg.apiUrl = DEFAULT_API_URL;
@@ -181,6 +224,8 @@ void saveConfig() {
   prefs.putString("apiUrl", cfg.apiUrl);
   prefs.putString("apiModel", cfg.apiModel);
   prefs.putString("apPass", cfg.apPass);
+  prefs.putString("okSsid", cfg.okSsid);
+  prefs.putString("okPass", cfg.okPass);
   prefs.end();
   Serial.println("[cfg] saved to NVS");
 }
@@ -403,10 +448,12 @@ float readDcVolts() {
   return (lastDcMv / 1000.0f) * DC_DIVIDER_RATIO + DC_OFFSET;
 }
 
-// AC current from the ACS712. RMS is taken around the batch's own mean, not
-// the stored zero: mains current is pure AC, so the mean of the output IS
-// the zero point. This makes the reading immune to the 5 V rail sagging
-// during Wi-Fi bursts (the ratiometric zero moves with VCC).
+// Current from the ACS712, reported as two components:
+//   ampsAc = RMS around the batch mean  -> AC load current
+//   ampsDc = (mean - zero)              -> DC / battery current
+// The AC path ignores the stored zero on purpose (mains averages to zero, and
+// the ratiometric zero moves with VCC). The DC path needs the zero, which is
+// calibrated at boot with no load and slowly re-tracked while Output 1 is off.
 float readAmps() {
   float sumSq = 0.0f;
   float sumV = 0.0f;
@@ -420,12 +467,23 @@ float readAmps() {
   float mean = sumV / samples;
   lastAmpMv = mean * 1000.0f;
 
-  // variance = E[x^2] - E[x]^2  (i.e. RMS^2 around the batch mean)
+  // AC: variance = E[x^2] - E[x]^2 (RMS^2 around the batch mean).
   float variance = (sumSq / samples) - (mean * mean);
   if (variance < 0.0f) variance = 0.0f;   // float rounding guard
-  float irms = sqrtf(variance) / ACS_SENSITIVITY;
-  if (irms < 0.05f) irms = 0.0f;   // dead zone near zero
-  return irms;
+  ampsAc = sqrtf(variance) / ACS_SENSITIVITY;
+  if (ampsAc < 0.05f) ampsAc = 0.0f;   // dead zone near zero
+
+  // DC: signed offset from the no-load zero.
+  ampsDc = (mean - acsZeroVolts) / ACS_SENSITIVITY;
+  if (fabsf(ampsDc) < 0.05f) ampsDc = 0.0f;
+
+  // No load current flows while Output 1 (DC) is released, so slowly follow
+  // the zero there to cancel VCC/temperature drift.
+  if (!output1State) {
+    acsZeroVolts += (mean - acsZeroVolts) * 0.01f;
+  }
+
+  return ACS_ON_DC_WIRE ? fabsf(ampsDc) : ampsAc;
 }
 
 // 0-100 % from the pack voltage, or -1 while the chemistry is unknown /
@@ -453,6 +511,24 @@ int batteryPercent(float volts) {
   return 0;
 }
 
+// Last battery % measured while the box was switched on, kept in NVS. A reboot
+// with the box off then shows the value from the last live run instead of a
+// fresh estimate from the resting pack voltage.
+int loadSavedBattPct() {
+  prefs.begin("powerbox", true);
+  int v = prefs.getInt("batPct", -1);
+  prefs.end();
+  if (v < 0) return -1;
+  return v > 100 ? 100 : v;
+}
+
+void saveBattPct(int pct) {
+  if (pct < 0) return;
+  prefs.begin("powerbox", false);
+  prefs.putInt("batPct", pct);
+  prefs.end();
+}
+
 // ACS712 zero point. Must run with no load current: called before the master
 // relay is energised, so the box is still unpowered for these ~400 ms.
 void calibrateCurrentZero() {
@@ -474,7 +550,34 @@ void sampleSensors() {
   acVolts = (acVolts < 1.0f && ac > 0.0f) ? ac : (acVolts + ac) * 0.5f;
   dcVolts = readDcVolts();
   amps = readAmps();
-  battPct = batteryPercent(dcVolts);
+
+  // Battery % always comes from the DC rail, which this box measures all the
+  // time. It is only refreshed while the box is switched on (master relay
+  // live): with the load released the pack rests at a slightly different
+  // voltage, so the UI keeps the last value taken during a live run until the
+  // box is switched on again. That value is also kept in NVS so a reboot with
+  // the box off still shows the last live reading (see loadSavedBattPct).
+  battPctLive = batteryPercent(dcVolts);
+  bool masterOn = !output2State;   // logical master ON = "เปิดไฟทั้งกล่อง"
+  static bool prevMasterOn = false;
+  static int savedPct = -1;
+  static unsigned long lastPctSave = 0;
+  if (masterOn) {
+    if (battPctLive >= 0) {
+      battPct = battPctLive;
+      // Persist on change, at most once a minute, to spare the flash.
+      if (battPct != savedPct && millis() - lastPctSave > 60000UL) {
+        savedPct = battPct;
+        lastPctSave = millis();
+        saveBattPct(battPct);
+      }
+    }
+  } else {
+    if (prevMasterOn) saveBattPct(battPct);   // freeze the exact value on switch-off
+    if (battPct < 0) battPct = battPctLive;   // no saved value yet (fresh board)
+  }
+  prevMasterOn = masterOn;
+
   sensorReadOk = true;
 }
 
@@ -548,11 +651,20 @@ void handleTest() {
 // whether the upstream link is up. Open http://192.168.4.1/api/status.
 void handleStatus() {
   bool staUp = (WiFi.status() == WL_CONNECTED);
-  char buf[640];
+  bool apBusy = (WiFi.softAPgetStationNum() > 0);
+  // Seconds until the next automatic join attempt; -1 = none scheduled.
+  long retryIn = -1;
+  if (!staUp && !apBusy && !joinSsid().isEmpty()) {
+    long due = (long)(lastWifiRetry + staRetryDelay) - (long)millis();
+    retryIn = due > 0 ? (due + 999) / 1000 : 0;
+  }
+  char buf[960];
   snprintf(buf, sizeof(buf),
            "{\"ap\":\"%s\",\"ap_ip\":\"%s\",\"sta_up\":%s,"
            "\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"rssi\":%d,"
            "\"configured\":%s,\"target_ssid\":\"%s\",\"heap\":%u,"
+           "\"last_ok_ssid\":\"%s\",\"retry_in_s\":%ld,\"retry_paused\":%s,"
+           "\"last_reason\":%d,\"sta_channel\":%u,"
            "\"master\":%s,\"dc\":%s,"
            "\"ac_v\":%.1f,\"dc_v\":%.2f,\"amp\":%.2f,\"bat\":%d,"
            "\"napt\":%s,\"clients\":%u,\"upstream_dns\":\"%s\"}",
@@ -565,6 +677,11 @@ void handleStatus() {
            cfg.ssid.isEmpty() ? "false" : "true",
            jsonEscape(cfg.ssid).c_str(),
            (unsigned)ESP.getFreeHeap(),
+           jsonEscape(cfg.okSsid).c_str(),
+           retryIn,
+           apBusy ? "true" : "false",
+           lastDisconnectReason,
+           (unsigned)staChannel,
            output2State ? "false" : "true",   // master ON = Output 2 released
            output1State ? "true" : "false",
            acVolts, dcVolts, amps, battPct,
@@ -577,14 +694,15 @@ void handleStatus() {
 // GET /api/sensors -> raw ADC values + calibration factors. Open this from a
 // phone while tuning ZMPT_CALIBRATION / DC_DIVIDER_RATIO / ACS_SENSITIVITY.
 void handleSensors() {
-  char buf[640];
+  char buf[768];
   snprintf(buf, sizeof(buf),
-           "{\"ok\":true,\"ac_v\":%.2f,\"dc_v\":%.2f,\"amp\":%.2f,\"bat\":%d,"
+           "{\"ok\":true,\"ac_v\":%.2f,\"dc_v\":%.2f,\"amp\":%.2f,"
+           "\"amp_ac\":%.2f,\"amp_dc\":%.2f,\"bat\":%d,\"bat_live\":%d,"
            "\"raw\":{\"ac_min_mv\":%u,\"ac_max_mv\":%u,\"ac_avg_mv\":%u,"
            "\"ac_pp_mv\":%u,\"ac_samples\":%u,\"dc_mv\":%.0f,\"amp_mv\":%.0f},"
            "\"cal\":{\"ac_scale\":%.3f,\"dc_ratio\":%.3f,\"dc_offset\":%.3f,"
            "\"acs_sensitivity\":%.3f,\"acs_zero_v\":%.3f}}",
-           acVolts, dcVolts, amps, battPct,
+           acVolts, dcVolts, amps, ampsAc, ampsDc, battPct, battPctLive,
            (unsigned)acDebug.mvMin, (unsigned)acDebug.mvMax,
            (unsigned)acDebug.mvAvg,
            (unsigned)(acDebug.mvMax >= acDebug.mvMin ? acDebug.mvMax - acDebug.mvMin : 0),
@@ -745,6 +863,22 @@ void handleChat() {
   sendJson(code, payload);
 }
 
+// GET /api/settings -> non-secret settings stored in NVS, so the browser never
+// has to keep credentials. Passwords / API keys are reported as flags only.
+void handleSettingsGet() {
+  char buf[640];
+  snprintf(buf, sizeof(buf),
+           "{\"ok\":true,\"ssid\":\"%s\",\"api_url\":\"%s\",\"api_model\":\"%s\","
+           "\"has_pass\":%s,\"has_api_key\":%s,\"ap_pass_set\":%s}",
+           jsonEscape(cfg.ssid).c_str(),
+           jsonEscape(cfg.apiUrl).c_str(),
+           jsonEscape(cfg.apiModel).c_str(),
+           cfg.pass.isEmpty() ? "false" : "true",
+           cfg.apiKey.isEmpty() ? "false" : "true",
+           cfg.apPass.isEmpty() ? "false" : "true");
+  sendJson(200, buf);
+}
+
 void handleSettings() {
   if (!server.hasArg("plain")) {
     sendJson(400, "{\"ok\":false,\"error\":\"empty request body\"}");
@@ -755,6 +889,9 @@ void handleSettings() {
   String newSsid, newPass, newKey, newUrl, newModel, newApPass;
   bool hasSsid = false, hasApPass = false;
   bool wifiChanged = false, apChanged = false;
+  // UI ส่ง true เมื่อยังต่อเน็ตไม่ได้ — ให้ลองเชื่อมต่อใหม่ทันทีแม้ค่าไม่เปลี่ยน
+  bool forceJoin = false;
+  jsonReadBool(body, "reconnect", forceJoin);
 
   hasSsid = jsonReadString(body, "ssid", newSsid) || jsonReadString(body, "wifiSsid", newSsid);
   if (hasSsid) newSsid.trim();
@@ -776,8 +913,12 @@ void handleSettings() {
     cfg.ssid = newSsid;
   }
   if (jsonReadString(body, "password", newPass) || jsonReadString(body, "wifiPass", newPass)) {
-    if (newPass != cfg.pass) wifiChanged = true;
-    cfg.pass = newPass;
+    // ช่องรหัสว่าง = คงรหัสเดิม (ฟอร์มไม่ได้ pre-fill รหัสจริงจากอุปกรณ์)
+    // เว้นแต่ SSID เปลี่ยน ซึ่งแปลว่าเป็นเครือข่ายใหม่
+    if (!newPass.isEmpty() || wifiChanged) {
+      if (newPass != cfg.pass) wifiChanged = true;
+      cfg.pass = newPass;
+    }
   }
   if (hasApPass && !newApPass.isEmpty() && newApPass != cfg.apPass) {
     cfg.apPass = newApPass;
@@ -786,8 +927,12 @@ void handleSettings() {
 
   if (jsonReadString(body, "API_KEY", newKey) || jsonReadString(body, "apiKey", newKey)) {
     newKey.trim();
-    cfg.apiKey = newKey;
+    // ช่องว่าง = ใช้คีย์เดิมที่เก็บใน NVS (ฟอร์มไม่ได้ส่งคีย์จริงกลับมา)
+    if (!newKey.isEmpty()) cfg.apiKey = newKey;
   }
+  bool clearKey = false;
+  jsonReadBool(body, "clearApiKey", clearKey);
+  if (clearKey) cfg.apiKey = "";
   if (jsonReadString(body, "AI_BASE_URL", newUrl) || jsonReadString(body, "apiUrl", newUrl)) {
     newUrl.trim();
     if (!newUrl.isEmpty()) cfg.apiUrl = newUrl;
@@ -799,15 +944,18 @@ void handleSettings() {
 
   saveConfig();
 
-  // ต่อใหม่เมื่อค่าเปลี่ยน หรือเมื่อยังไม่ต่อติด (เช่น กดบันทึกซ้ำหลังเปิด router)
-  bool shouldJoin = wifiChanged || (WiFi.status() != WL_CONNECTED);
+  // ต่อใหม่เฉพาะเมื่อค่า Wi-Fi เปลี่ยน — การกดบันทึกค่า AI API อย่างเดียว
+  // ต้องไม่ไปกระตุ้นการสแกน Wi-Fi ที่ทำให้ AP กระตุก
+  bool shouldJoin = wifiChanged || (forceJoin && !cfg.ssid.isEmpty());
   if (shouldJoin && !cfg.ssid.isEmpty()) {
     Serial.printf("[wifi] joining \"%s\"\n", cfg.ssid.c_str());
+    fallbackActive = false;
+    staFailCount = 0;
+    staBssidValid = false;   // SSID/รหัสใหม่อาจอยู่คนละ BSSID/channel
     WiFi.disconnect();  // ตัดการเชื่อมต่อเดิมก่อนสลับเครือข่าย
-    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
-    staAnnounced = false;
-    lastWifiRetry = millis();
     staRetryDelay = STA_RETRY_MIN_MS;
+    startStaJoin(false);
+    staAnnounced = false;
   }
 
   // Changing the AP password drops every AP client, so restart the AP a
@@ -824,6 +972,43 @@ void handleSettings() {
   sendJson(200, resp);
 }
 
+// POST /api/wifi/reconnect -> join the saved network right now. The user asked
+// for it explicitly, so this runs even while an AP client is connected.
+void handleWifiReconnect() {
+  if (cfg.ssid.isEmpty()) {
+    sendJson(400, "{\"ok\":false,\"error\":\"no saved network\"}");
+    return;
+  }
+  fallbackActive = false;
+  staFailCount = 0;
+  staBssidValid = false;
+  staRetryDelay = STA_RETRY_MIN_MS;
+  WiFi.disconnect();
+  startStaJoin(false);
+  staAnnounced = false;
+  sendJson(200, "{\"ok\":true}");
+}
+
+// POST /api/wifi/forget -> forget the saved uplink so the box stops hunting for
+// a network that is no longer around. The setup AP keeps running.
+void handleWifiForget() {
+  cfg.ssid = "";
+  cfg.pass = "";
+  cfg.okSsid = "";
+  cfg.okPass = "";
+  saveConfig();
+
+  fallbackActive = false;
+  staFailCount = 0;
+  staBssidValid = false;
+  staChannel = 0;
+  staAnnounced = false;
+  WiFi.disconnect();
+
+  Serial.println("[wifi] saved network forgotten (AP only)");
+  sendJson(200, "{\"ok\":true}");
+}
+
 void handleNotFound() {
   // The UI requests the JS with "?v=5"; be tolerant of the query string.
   if (server.uri().startsWith("/powerbox-control.js")) {
@@ -835,6 +1020,38 @@ void handleNotFound() {
 }
 
 /* ── Wi-Fi status helpers ────────────────────────────────────────────── */
+
+// The AP follows the uplink channel when known: the single radio cannot serve
+// two channels, and starting on the right one avoids dropping AP clients every
+// time the uplink comes back.
+uint8_t apChannel() {
+  return staChannel ? staChannel : 1;
+}
+
+// Target of the next join attempt. Normally the network the user saved last;
+// after repeated failures the last network that actually worked.
+const String &joinSsid() { return fallbackActive ? cfg.okSsid : cfg.ssid; }
+const String &joinPass() { return fallbackActive ? cfg.okPass : cfg.pass; }
+
+// useCache = connect straight to the remembered channel/BSSID, which skips the
+// full-channel scan that would knock AP clients off for a second or two.
+void startStaJoin(bool useCache) {
+  const String &ssid = joinSsid();
+  const String &pass = joinPass();
+  if (ssid.isEmpty()) return;
+
+  staJoinStartedAt = millis();
+  lastWifiRetry = millis();
+
+  if (useCache && staBssidValid && staChannel) {
+    WiFi.begin(ssid.c_str(), pass.c_str(), staChannel, staBssid);
+    Serial.printf("[wifi] join \"%s\" (ch %u, no scan)\n",
+                  ssid.c_str(), (unsigned)staChannel);
+  } else {
+    WiFi.begin(ssid.c_str(), pass.c_str());
+    Serial.printf("[wifi] join \"%s\" (scan)\n", ssid.c_str());
+  }
+}
 
 void printNetworkInfo() {
   Serial.println();
@@ -849,6 +1066,9 @@ void printNetworkInfo() {
     Serial.println("mDNS      : http://powerbox.local");
   } else {
     Serial.println("Home Wi-Fi: not connected (setup AP only)");
+  }
+  if (!cfg.okSsid.isEmpty() && cfg.okSsid != cfg.ssid) {
+    Serial.printf("Last good : %s (fallback)\n", cfg.okSsid.c_str());
   }
   Serial.println("------------------------------------");
   Serial.println();
@@ -867,13 +1087,46 @@ void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
     case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED:
       Serial.println("[wifi] AP client left");
       break;
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP: {
+      bool wasFallback = fallbackActive;
       staRetryDelay = STA_RETRY_MIN_MS;
-      Serial.printf("[wifi] STA got IP %s\n", WiFi.localIP().toString().c_str());
+      staFailCount = 0;
+      fallbackActive = false;
+      staChannel = WiFi.channel();
+      const uint8_t *bssid = WiFi.BSSID();
+      if (bssid) {
+        memcpy(staBssid, bssid, 6);
+        staBssidValid = true;
+      }
+      // Remember the network that really worked, so a typo in a later setting
+      // can fall back to it. Do not overwrite it when we just connected to it.
+      if (!wasFallback &&
+          (cfg.ssid != cfg.okSsid || cfg.pass != cfg.okPass)) {
+        cfg.okSsid = cfg.ssid;
+        cfg.okPass = cfg.pass;
+        saveOkPending = true;
+      }
+      Serial.printf("[wifi] STA got IP %s (ch %u)\n",
+                    WiFi.localIP().toString().c_str(), (unsigned)staChannel);
       break;
+    }
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-      Serial.printf("[wifi] STA disconnected (reason %d)\n",
-                    (int)info.wifi_sta_disconnected.reason);
+      lastDisconnectReason = (int)info.wifi_sta_disconnected.reason;
+      Serial.printf("[wifi] STA disconnected (reason %d)\n", lastDisconnectReason);
+      // Three misses on the saved network -> try the last known-good one;
+      // three misses there too -> go back, so it keeps alternating slowly.
+      if (++staFailCount >= 3) {
+        staFailCount = 0;
+        staBssidValid = false;
+        if (!fallbackActive && !cfg.okSsid.isEmpty() && cfg.okSsid != cfg.ssid) {
+          fallbackActive = true;
+          Serial.printf("[wifi] falling back to last known-good \"%s\"\n",
+                        cfg.okSsid.c_str());
+        } else if (fallbackActive) {
+          fallbackActive = false;
+          Serial.println("[wifi] fallback failed too - back to the saved network");
+        }
+      }
       break;
     default:
       break;
@@ -883,6 +1136,9 @@ void onWifiEvent(arduino_event_id_t event, arduino_event_info_t info) {
 void beginWifi() {
   WiFi.persistent(false);
   WiFi.setSleep(false);
+  // Retries are driven by loop() only: the core's own reconnect would scan
+  // behind our back and make the AP unreachable while the uplink is missing.
+  WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_AP_STA);
 
   // Explicit AP addressing + DHCP pool (same as the upstream repo), so clients
@@ -891,14 +1147,14 @@ void beginWifi() {
     Serial.println("[wifi] softAPConfig failed");
   }
 
-  bool apOk = WiFi.softAP(AP_SSID_NAME, cfg.apPass.c_str(), 1, 0, AP_MAX_CLIENTS);
-  Serial.printf("[wifi] softAP \"%s\" %s, IP %s\n",
+  bool apOk = WiFi.softAP(AP_SSID_NAME, cfg.apPass.c_str(), apChannel(), 0, AP_MAX_CLIENTS);
+  Serial.printf("[wifi] softAP \"%s\" %s, IP %s (ch %u)\n",
                 AP_SSID_NAME, apOk ? "OK" : "FAILED",
-                WiFi.softAPIP().toString().c_str());
+                WiFi.softAPIP().toString().c_str(), (unsigned)apChannel());
 
   if (!cfg.ssid.isEmpty()) {
     Serial.printf("[wifi] connecting to \"%s\"\n", cfg.ssid.c_str());
-    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+    startStaJoin(false);
   } else {
     Serial.println("[wifi] no saved credentials - setup AP only");
   }
@@ -916,10 +1172,10 @@ void setup() {
 
   // Relays first: pre-load HIGH before switching to open-drain so the pin
   // never glitches LOW (which would energise an active-low relay). In this
-  // init window both coils are released, so the master is CUT and no load
-  // current flows while the ACS712 zero is measured below. applyPower(true,
-  // false) right after energises Output 2 -> master LIVE, DC off (upstream
-  // boot state).
+  // init window both coils are released, so the master is CUT: no load current
+  // flows while the ACS712 zero is measured below. applyPower(false, false)
+  // right after keeps it CUT (boot state = box off) until the UI switches it
+  // on, so a power cut or reboot never energises the load by itself.
   digitalWrite(OUTPUT1_PIN, HIGH);
   digitalWrite(OUTPUT2_PIN, HIGH);
   if (OUTPUT_ACTIVE_LOW) {
@@ -941,10 +1197,12 @@ void setup() {
   // so no load current flows while we measure the offset.
   calibrateCurrentZero();
 
-  applyPower(true, false);
-  Serial.printf("[power] boot master=ON dc=OFF (out1=%d out2=%d)\n",
+  applyPower(false, false);
+  Serial.printf("[power] boot master=OFF (power cut) dc=OFF (out1=%d out2=%d)\n",
                 output1State ? 1 : 0, output2State ? 1 : 0);
 
+  // Show the last live battery reading until the box is switched on again.
+  battPct = loadSavedBattPct();
   sampleSensors();
   Serial.printf("[adc] first: ac=%.1fV dc=%.2fV amp=%.2fA\n",
                 acVolts, dcVolts, amps);
@@ -963,6 +1221,7 @@ void setup() {
   server.on("/powerbox-control.js", HTTP_GET, handleJs);
   server.on("/api/chat", HTTP_POST, handleChat);
   server.on("/api/settings", HTTP_POST, handleSettings);
+  server.on("/api/settings", HTTP_GET, handleSettingsGet);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/sensors", HTTP_GET, handleSensors);
   server.on("/api/sensors/recal", HTTP_POST, handleSensorsRecal);
@@ -971,6 +1230,8 @@ void setup() {
   server.on("/api/power", HTTP_GET, handlePowerGet);
   server.on("/api/power", HTTP_POST, handlePowerSet);
   server.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
+  server.on("/api/wifi/reconnect", HTTP_POST, handleWifiReconnect);
+  server.on("/api/wifi/forget", HTTP_POST, handleWifiForget);
   server.on("/favicon.ico", HTTP_GET, []() { server.send(204); });
 
   // Captive-portal probes used by Android / iOS / Windows.
@@ -996,7 +1257,7 @@ void loop() {
   if (apRestartAt != 0 && (long)(now - apRestartAt) >= 0) {
     apRestartAt = 0;
     Serial.println("[wifi] applying new AP password");
-    WiFi.softAP(AP_SSID_NAME, cfg.apPass.c_str(), 1, 0, AP_MAX_CLIENTS);
+    WiFi.softAP(AP_SSID_NAME, cfg.apPass.c_str(), apChannel(), 0, AP_MAX_CLIENTS);
     naptActive = false;  // re-apply sharing on the next tick
   }
 
@@ -1025,19 +1286,30 @@ void loop() {
   // Periodic serial line so the readings can be compared with a multimeter.
   if (now - lastSensorLog >= SENSOR_LOG_INTERVAL_MS) {
     lastSensorLog = now;
-    Serial.printf("[adc] ac=%.3fV (pp %umV) dc=%.2fV (%.0fmV) amp=%.2fA bat=%d%%\n",
+    Serial.printf("[adc] ac=%.3fV (pp %umV) dc=%.2fV (%.0fmV) amp=%.2fA "
+                  "(ac %.2f dc %+.2f) bat=%d%%\n",
                   acVolts, (unsigned)(acDebug.mvMax >= acDebug.mvMin ? acDebug.mvMax - acDebug.mvMin : 0),
-                  dcVolts, lastDcMv, amps, battPct);
+                  dcVolts, lastDcMv, amps, ampsAc, ampsDc, battPct);
   }
 
-  // Keep trying saved credentials with exponential backoff. Each attempt scans
-  // all channels on the single radio, which briefly starves the AP, so we space
-  // them out instead of retrying every few seconds.
-  if (!connected && !cfg.ssid.isEmpty() && now - lastWifiRetry > staRetryDelay) {
-    lastWifiRetry = now;
-    Serial.printf("[wifi] retrying \"%s\" (backoff %lus)\n",
-                  cfg.ssid.c_str(), staRetryDelay / 1000UL);
-    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  // Keep trying the saved credentials with exponential backoff, but never while
+  // an AP client is connected: a join attempt scans all channels on the single
+  // radio and makes the setup AP unreachable for a couple of seconds.
+  bool apBusy = (WiFi.softAPgetStationNum() > 0);
+  bool joinDue = (now - lastWifiRetry > staRetryDelay) &&
+                 (now - staJoinStartedAt > STA_JOIN_TIMEOUT_MS);
+  if (!connected && !apBusy && !joinSsid().isEmpty() && joinDue) {
+    Serial.printf("[wifi] retrying \"%s\" (backoff %lus%s)\n",
+                  joinSsid().c_str(), staRetryDelay / 1000UL,
+                  fallbackActive ? ", fallback" : "");
+    startStaJoin(true);
     staRetryDelay = min(staRetryDelay * 2UL, STA_RETRY_MAX_MS);
+  }
+
+  // NVS write requested by the Wi-Fi event callback (must not run in the
+  // event task).
+  if (saveOkPending) {
+    saveOkPending = false;
+    saveConfig();
   }
 }

@@ -26,48 +26,42 @@
   var AI_CONFIG = {
     API_KEY: DEFAULT_AI_CONFIG.API_KEY,
     AI_BASE_URL: DEFAULT_AI_CONFIG.AI_BASE_URL,
-    AI_MODEL: DEFAULT_AI_CONFIG.AI_MODEL
+    AI_MODEL: DEFAULT_AI_CONFIG.AI_MODEL,
+    HAS_KEY: false
   };
 
-  // ไม่มีค่า Wi-Fi ปลอมเป็น default: ค่าจริงมาจาก ESP32 (/api/status)
-  // หรือจากสิ่งที่ผู้ใช้บันทึกไว้ใน localStorage ครั้งก่อน
+  // ค่า Wi-Fi: ยึดค่าจริงจาก ESP32 (NVS) เท่านั้น ไม่เก็บรหัสในเบราว์เซอร์
+  // ฟอร์มจะ pre-fill จาก GET /api/settings ตอนเปิดหน้าตั้งค่า
   var WIFI_CONFIG = {
     ssid: '',
-    password: ''
+    password: '',
+    hasPass: false
   };
 
-  var STORAGE_KEY_SETTINGS = 'powerbox_settings_v1';
+  // คีย์เก่าที่เวอร์ชันก่อนเคยเก็บใน localStorage — ลบทิ้งตอนโหลดหน้า
+  var LEGACY_STORAGE_KEY = 'powerbox_settings_v1';
+  try {
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch (_e){}
 
-  // ค่า SSID ปลอมที่เวอร์ชันเก่าเคยใส่เป็น default — ถอยออกจาก localStorage
-  // เดิม เพื่อไม่ให้ฟอร์ม pre-fill ชื่อเครือข่ายที่ไม่มีอยู่จริง
-  var LEGACY_FAKE_SSIDS = ['PowerBox_Home_2.4G'];
-
-  function loadSavedSettings(){
-    try {
-      var raw = localStorage.getItem(STORAGE_KEY_SETTINGS);
-      if (!raw) return;
-      var parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object'){
-        if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()){
-          AI_CONFIG.API_KEY = parsed.apiKey.trim();
-        }
-        if (typeof parsed.apiUrl === 'string' && parsed.apiUrl.trim()){
-          AI_CONFIG.AI_BASE_URL = parsed.apiUrl.trim();
-        }
-        if (typeof parsed.apiModel === 'string' && parsed.apiModel.trim()){
-          AI_CONFIG.AI_MODEL = parsed.apiModel.trim();
-        }
-        if (typeof parsed.wifiSsid === 'string' && parsed.wifiSsid.trim() &&
-            LEGACY_FAKE_SSIDS.indexOf(parsed.wifiSsid.trim()) === -1){
-          WIFI_CONFIG.ssid = parsed.wifiSsid.trim();
-        }
-        if (typeof parsed.wifiPass === 'string'){
-          WIFI_CONFIG.password = parsed.wifiPass;
-        }
-      }
-    } catch (_e){}
+  // ค่าตั้งค่าที่ไม่ใช่ความลับ อ่านจาก ESP32 (/api/settings)
+  function fetchDeviceSettings(){
+    if (!isDeviceUi()) return Promise.resolve(false);
+    return fetch('/api/settings', { cache: 'no-store' })
+      .then(function(res){
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function(d){
+        if (typeof d.ssid === 'string') WIFI_CONFIG.ssid = d.ssid;
+        WIFI_CONFIG.hasPass = !!d.has_pass;
+        if (typeof d.api_url === 'string' && d.api_url) AI_CONFIG.AI_BASE_URL = d.api_url;
+        if (typeof d.api_model === 'string' && d.api_model) AI_CONFIG.AI_MODEL = d.api_model;
+        AI_CONFIG.HAS_KEY = !!d.has_api_key;
+        return true;
+      })
+      .catch(function(){ return false; });
   }
-  loadSavedSettings();
 
   function isAcActive(){
     return state.master;
@@ -207,6 +201,7 @@
       connDot.classList.toggle('off', !deviceOnline);
     }
     applyWifiPanelStatus();
+    applyNetBanner();
 
     renderSchedules();
   }
@@ -266,6 +261,12 @@
     napt: false,       // NAPT ทำงานจริงอยู่หรือไม่
     clients: 0,        // จำนวนเครื่องที่ต่อ PowerBox_AP
     upstreamDns: '',
+    configured: false, // มี SSID ที่บันทึกไว้หรือยัง
+    targetSsid: '',    // เน็ตที่บอร์ดกำลังพยายามต่อ
+    lastOkSsid: '',    // เน็ตล่าสุดที่ต่อได้จริง
+    retryInS: -1,      // วินาทีก่อนลองใหม่ (-1 = ไม่ได้ตั้งเวลา)
+    retryPaused: false,// หยุดลองเพราะมีเครื่องต่อ AP อยู่
+    lastReason: 0,     // reason code ของการหลุดครั้งล่าสุด
     powerPending: false, // กำลังส่งคำสั่งเปิด/ปิดไฟอยู่ (กัน poll ทับ)
     pending: false
   };
@@ -294,6 +295,12 @@
         DEVICE_STATUS.napt = !!d.napt;
         DEVICE_STATUS.clients = (typeof d.clients === 'number') ? d.clients : 0;
         DEVICE_STATUS.upstreamDns = d.upstream_dns || '';
+        DEVICE_STATUS.configured = !!d.configured;
+        DEVICE_STATUS.targetSsid = d.target_ssid || '';
+        DEVICE_STATUS.lastOkSsid = d.last_ok_ssid || '';
+        DEVICE_STATUS.retryInS = (typeof d.retry_in_s === 'number') ? d.retry_in_s : -1;
+        DEVICE_STATUS.retryPaused = !!d.retry_paused;
+        DEVICE_STATUS.lastReason = (typeof d.last_reason === 'number') ? d.last_reason : 0;
         // สวิตช์จริงบนกล่อง — ใช้ sync ทุกเครื่องที่เปิดหน้านี้อยู่
         // (ข้ามระหว่างที่เรากำลังส่งคำสั่ง เพื่อไม่ให้ค่าที่เพิ่งกดถูกทับ)
         if (!DEVICE_STATUS.powerPending){
@@ -366,12 +373,54 @@
       text = DEVICE_STATUS.ssid + (DEVICE_STATUS.ip ? ' · ' + DEVICE_STATUS.ip : '');
       online = true;
     } else {
-      text = 'ยังไม่เชื่อมต่อ Wi-Fi บ้าน (โหมด AP)';
+      text = 'ยังไม่เชื่อมต่อ Wi-Fi ปลายทาง (โหมด AP)';
       online = false;
     }
 
     if (dot) dot.classList.toggle('off', !online);
     if (label) label.textContent = text;
+
+    // เน็ตล่าสุดที่ใช้ได้ + สถานะการลองใหม่ (ค่าจริงจากอุปกรณ์เท่านั้น)
+    var lastOk = $('wifi-lastok');
+    var lastOkSsid = $('wifi-lastok-ssid');
+    var hint = $('wifi-retry-hint');
+    if (lastOk && lastOkSsid){
+      var show = isDeviceUi() && DEVICE_STATUS.reachable && !!DEVICE_STATUS.lastOkSsid;
+      lastOk.hidden = !show;
+      if (show){
+        lastOkSsid.textContent = DEVICE_STATUS.lastOkSsid;
+        if (hint){
+          if (DEVICE_STATUS.staUp){
+            hint.textContent = '· กำลังใช้งานอยู่';
+          } else if (DEVICE_STATUS.retryPaused){
+            hint.textContent = '· หยุดลองชั่วคราวขณะมีเครื่องต่อ PowerBox_AP';
+          } else if (DEVICE_STATUS.retryInS >= 0){
+            hint.textContent = '· จะลองใหม่ใน ' + DEVICE_STATUS.retryInS + ' วินาที';
+          } else {
+            hint.textContent = '';
+          }
+        }
+      }
+    }
+  }
+
+  // แบนเนอร์ใต้ topbar: บอกว่าเน็ตยังไม่พร้อม แต่ไม่เด้งไปหน้าตั้งค่าเอง
+  function applyNetBanner(){
+    var banner = $('net-banner');
+    var textEl = $('net-banner-text');
+    if (!banner || !textEl) return;
+
+    var show = isDeviceUi() && DEVICE_STATUS.known && DEVICE_STATUS.reachable && !DEVICE_STATUS.staUp;
+    banner.hidden = !show;
+    if (!show) return;
+
+    if (!DEVICE_STATUS.configured){
+      textEl.textContent = 'ยังไม่ได้ตั้งค่า Wi-Fi — ต่อ PowerBox_AP อยู่ ตั้งค่าเพื่อให้กล่องออนไลน์';
+    } else if (DEVICE_STATUS.targetSsid){
+      textEl.textContent = 'เน็ต "' + DEVICE_STATUS.targetSsid + '" ยังไม่พร้อม — PowerBox_AP ยังใช้งานได้';
+    } else {
+      textEl.textContent = 'ยังไม่ได้เชื่อมต่อ Wi-Fi ปลายทาง — PowerBox_AP ยังใช้งานได้';
+    }
   }
 
   function circText(){
@@ -855,7 +904,11 @@
       }
     }
 
-    // 2. ลองยิงตรงจาก Browser ไปยัง AI_BASE_URL
+    // 2. โหมดพรีวิว (ไม่มี ESP32) เท่านั้นที่ยิงตรงจากเบราว์เซอร์
+    //    โหมดอุปกรณ์ต้องผ่าน /api/chat เท่านั้น เพื่อไม่ให้คีย์หลุดออกไปฝั่งเว็บ
+    if (isDeviceUi()){
+      throw new Error('AI request failed on device');
+    }
     if (!env || !env.API_KEY){
       throw new Error('NO_API_KEY');
     }
@@ -1080,6 +1133,25 @@
       chatHistory = chatHistory.slice(-16);
     }
 
+    // ไม่มีเน็ตปลายทาง: ตอบด้วยคำสั่งพื้นฐานในเครื่องทันที
+    // ไม่ต้องรอ HTTP timeout 45 วินาที
+    if (isDeviceUi() && DEVICE_STATUS.known && !DEVICE_STATUS.staUp){
+      var offlineRaw = localSmartFallback(userText);
+      var offlineClean = parseAndExecuteAiCommands(offlineRaw);
+      chatHistory.push({ role: 'assistant', content: offlineClean });
+      if ($('ai-status-text')) $('ai-status-text').textContent = 'ออฟไลน์ · ใช้คำสั่งพื้นฐาน';
+      t.querySelector('.bubble').innerHTML =
+        '<span class="mono">ยังไม่มีเน็ต — สั่งงานพื้นฐานได้ แต่ AI ตอบเต็มรูปแบบไม่ได้ (ตั้งค่า Wi-Fi ก่อน)</span><br>' +
+        offlineClean;
+      t.classList.remove('ajax');
+      chatBody.scrollTop = chatBody.scrollHeight;
+      if (!chatOpen){
+        unreadCount += 1;
+        updateChatWindowUI();
+      }
+      return;
+    }
+
     var messages = [{ role: 'system', content: buildSystemPrompt() }].concat(chatHistory);
 
     try {
@@ -1174,24 +1246,34 @@
 
     function populateSettingsForm(){
       if ($('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = WIFI_CONFIG.ssid || '';
-      if ($('cfg-wifi-pass')) $('cfg-wifi-pass').value = WIFI_CONFIG.password || '';
+      // ไม่ pre-fill รหัสผ่าน/คีย์ (ไม่เก็บในเบราว์เซอร์) — เว้นว่าง = ใช้ค่าเดิมใน NVS
+      if ($('cfg-wifi-pass')){
+        $('cfg-wifi-pass').value = '';
+        $('cfg-wifi-pass').placeholder = WIFI_CONFIG.hasPass
+          ? 'บันทึกไว้แล้ว — เว้นว่าง = ใช้รหัสเดิม'
+          : 'กรอกรหัสผ่าน Wi-Fi…';
+      }
       // ไม่ pre-fill รหัสผ่าน AP เพื่อไม่ให้เก็บ/แสดงรหัสในเครื่องเกินจำเป็น
       if ($('cfg-ap-pass')) $('cfg-ap-pass').value = '';
       applyWifiPanelStatus();
 
       if ($('cfg-api-url')) $('cfg-api-url').value = AI_CONFIG.AI_BASE_URL || '';
-      if ($('cfg-api-key')) $('cfg-api-key').value = AI_CONFIG.API_KEY || '';
+      if ($('cfg-api-key')){
+        $('cfg-api-key').value = '';
+        $('cfg-api-key').placeholder = AI_CONFIG.HAS_KEY
+          ? 'บันทึกไว้แล้ว — เว้นว่าง = ใช้คีย์เดิม'
+          : 'ใส่ API Key (เช่น tm_... หรือ sk-...)';
+      }
       if ($('cfg-api-model')) $('cfg-api-model').value = AI_CONFIG.AI_MODEL || '';
       setMsg('', false);
     }
 
     function openSettings(){
-      populateSettingsForm();
       backdrop.classList.add('open');
       backdrop.setAttribute('aria-hidden', 'false');
-      // ดึงสถานะจริงทุกครั้งที่เปิดหน้าต่าง (ไม่ใช้ค่าที่เดาไว้)
-      fetchDeviceStatus().then(function(){
-        applyWifiPanelStatus();
+      // ค่าจริงทั้งหมดมาจาก ESP32 (NVS) ไม่ใช่จากเบราว์เซอร์
+      Promise.all([fetchDeviceStatus(), fetchDeviceSettings()]).then(function(){
+        populateSettingsForm();
       });
     }
 
@@ -1202,6 +1284,9 @@
     }
 
     openBtn.addEventListener('click', openSettings);
+    // ปุ่มในแบนเนอร์เตือนเน็ต — เปิดหน้าตั้งค่าเอง ไม่ auto-open
+    var bannerBtn = $('net-banner-btn');
+    if (bannerBtn) bannerBtn.addEventListener('click', openSettings);
     if (closeBtn) closeBtn.addEventListener('click', closeSettings);
     if (cancelBtn) cancelBtn.addEventListener('click', closeSettings);
 
@@ -1291,13 +1376,93 @@
       });
     }
 
-    // ปุ่มคืนค่าเริ่มต้นของ AI API
+    // ปุ่มคืนค่าเริ่มต้นของ AI API (ไม่ใส่คีย์ลงในช่อง — เว้นว่าง = ใช้คีย์เดิม)
     if (resetApiBtn){
       resetApiBtn.addEventListener('click', function(){
         if ($('cfg-api-url')) $('cfg-api-url').value = DEFAULT_AI_CONFIG.AI_BASE_URL;
-        if ($('cfg-api-key')) $('cfg-api-key').value = DEFAULT_AI_CONFIG.API_KEY;
+        if ($('cfg-api-key')){
+          $('cfg-api-key').value = '';
+          $('cfg-api-key').placeholder = AI_CONFIG.HAS_KEY
+            ? 'บันทึกไว้แล้ว — เว้นว่าง = ใช้คีย์เดิม'
+            : 'ใส่ API Key (เช่น tm_... หรือ sk-...)';
+        }
         if ($('cfg-api-model')) $('cfg-api-model').value = DEFAULT_AI_CONFIG.AI_MODEL;
-        setMsg('คืนค่าเริ่มต้น API แล้ว (กดบันทึกเพื่อยืนยัน)', false);
+        setMsg('คืนค่าเริ่มต้น URL/โมเดลแล้ว (กดบันทึกเพื่อยืนยัน)', false);
+      });
+    }
+
+    // ลองเชื่อมต่อใหม่ — ใช้ค่าที่บันทึกไว้ ไม่ต้องกรอกใหม่
+    var reconnectBtn = $('wifi-reconnect-btn');
+    if (reconnectBtn){
+      reconnectBtn.addEventListener('click', async function(){
+        if (!isDeviceUi()){
+          setMsg('ใช้ได้เฉพาะเมื่อเปิดหน้านี้จากตัวกล่อง PowerBox', true);
+          return;
+        }
+        reconnectBtn.disabled = true;
+        setMsg('กำลังเชื่อมต่อใหม่…', false);
+        try {
+          var res = await fetch('/api/wifi/reconnect', { method: 'POST' });
+          var payload = null;
+          try { payload = await res.json(); } catch (_e){}
+          if (!res.ok || !payload || payload.ok !== true){
+            setMsg('เชื่อมต่อใหม่ไม่สำเร็จ', true);
+            reconnectBtn.disabled = false;
+            return;
+          }
+        } catch (e){
+          setMsg('เชื่อมต่อกล่องไม่ได้', true);
+          reconnectBtn.disabled = false;
+          return;
+        }
+
+        var target = WIFI_CONFIG.ssid || DEVICE_STATUS.targetSsid;
+        if (!target){
+          reconnectBtn.disabled = false;
+          setMsg('ยังไม่มีเครือข่ายที่บันทึกไว้ — กรอก SSID แล้วกดบันทึกก่อน', true);
+          return;
+        }
+        var joined = await waitForWifiJoin(target, 20000);
+        reconnectBtn.disabled = false;
+        await fetchDeviceStatus();
+        applyWifiPanelStatus();
+        setMsg(joined
+          ? '✓ เชื่อมต่อ "' + target + '" สำเร็จ'
+          : 'ยังเชื่อมต่อ "' + target + '" ไม่ได้ — ตรวจรหัสผ่าน/สัญญาณ', !joined);
+      });
+    }
+
+    // ลืมเครือข่ายที่บันทึกไว้ — กล่องจะหยุดพยายามต่อและเปิด AP ไว้อย่างเดียว
+    var forgetBtn = $('wifi-forget-btn');
+    if (forgetBtn){
+      forgetBtn.addEventListener('click', async function(){
+        if (!isDeviceUi()){
+          setMsg('ใช้ได้เฉพาะเมื่อเปิดหน้านี้จากตัวกล่อง PowerBox', true);
+          return;
+        }
+        if (!window.confirm('ลืมเครือข่ายที่บันทึกไว้? กล่องจะหยุดพยายามต่อ และเปิด PowerBox_AP ไว้ให้ตั้งค่าใหม่')) return;
+
+        forgetBtn.disabled = true;
+        setMsg('กำลังลืมเครือข่าย…', false);
+        try {
+          var res = await fetch('/api/wifi/forget', { method: 'POST' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+        } catch (e){
+          setMsg('ลืมเครือข่ายไม่สำเร็จ — ติดต่อกล่องไม่ได้', true);
+          forgetBtn.disabled = false;
+          return;
+        }
+
+        WIFI_CONFIG.ssid = '';
+        WIFI_CONFIG.password = '';
+        WIFI_CONFIG.hasPass = false;
+        if ($('cfg-wifi-ssid')) $('cfg-wifi-ssid').value = '';
+        if ($('cfg-wifi-pass')) $('cfg-wifi-pass').value = '';
+        await fetchDeviceStatus();
+        applyWifiPanelStatus();
+        applyNetBanner();
+        setMsg('ลืมเครือข่ายแล้ว — กล่องเปิด PowerBox_AP ไว้ให้ตั้งค่าใหม่', false);
+        forgetBtn.disabled = false;
       });
     }
 
@@ -1322,16 +1487,26 @@
           return;
         }
 
-        // เก็บค่าที่ผู้ใช้กรอกไว้ใช้แสดงผลทันที (ค่าจริงยืนยันจากอุปกรณ์อีกที)
-        WIFI_CONFIG.ssid = newSsid;
-        WIFI_CONFIG.password = newPass;
+        // ค่าจริงเก็บที่ ESP32 (NVS) เท่านั้น — เบราว์เซอร์ไม่เก็บรหัส/คีย์
+        var prevSsid = DEVICE_STATUS.ssid || DEVICE_STATUS.targetSsid || '';
+        var wifiChanged = isDeviceUi() && (newSsid !== prevSsid || newPass.length > 0);
+        var expectJoin = isDeviceUi() && (wifiChanged || !DEVICE_STATUS.staUp);
 
+        WIFI_CONFIG.ssid = newSsid;
+        WIFI_CONFIG.password = newPass;   // ส่งไปครั้งนี้เท่านั้น ไม่เก็บในเบราว์เซอร์
         AI_CONFIG.AI_BASE_URL = newApiUrl;
-        AI_CONFIG.API_KEY = newApiKey;
+        if (newApiKey) AI_CONFIG.API_KEY = newApiKey;
         AI_CONFIG.AI_MODEL = newApiModel;
 
         saveBtn.disabled = true;
         setMsg('กำลังบันทึก…', false);
+
+        // ส่งเฉพาะค่าที่ผู้ใช้กรอก: คีย์/รหัสว่าง = คงค่าเดิมใน NVS
+        var aiPayload = {
+          AI_BASE_URL: AI_CONFIG.AI_BASE_URL,
+          AI_MODEL: AI_CONFIG.AI_MODEL
+        };
+        if (newApiKey) aiPayload.API_KEY = newApiKey;
 
         // ส่งค่าไปยัง ESP32 จริง และตรวจผลลัพธ์
         if (isDeviceUi()){
@@ -1341,8 +1516,10 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 wifi: WIFI_CONFIG,
-                ai: AI_CONFIG,
-                apPassword: newApPass
+                ai: aiPayload,
+                apPassword: newApPass,
+                // ยังไม่ต่อเน็ตอยู่ → ให้บอร์ดลองเชื่อมต่อใหม่ทันที
+                reconnect: expectJoin
               })
             });
             var payload = null;
@@ -1361,18 +1538,10 @@
             return;
           }
         } else {
-          setMsg('โหมดพรีวิวในเครื่อง — บันทึกเฉพาะค่าในเบราว์เซอร์', false);
+          setMsg('โหมดพรีวิวในเครื่อง — ไม่มีกล่องให้บันทึกค่า', false);
         }
 
-        try {
-          localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify({
-            wifiSsid: WIFI_CONFIG.ssid,
-            wifiPass: WIFI_CONFIG.password,
-            apiUrl: AI_CONFIG.AI_BASE_URL,
-            apiKey: AI_CONFIG.API_KEY,
-            apiModel: AI_CONFIG.AI_MODEL
-          }));
-        } catch (_e){}
+        // ไม่มีการเก็บค่าลง localStorage: ค่าจริงอยู่ใน NVS ของ ESP32 แล้ว
 
         // เปลี่ยนรหัส PowerBox_AP → AP จะรีสตาร์ตหลังจากตอบกลับไปแล้ว
         // (เครื่องนี้จะหลุดจาก AP ต้องต่อใหม่ด้วยรหัสใหม่)
@@ -1387,27 +1556,36 @@
         }
 
         // รอผลการเชื่อมต่อจริงจากอุปกรณ์ (สูงสุด 20 วินาที) ก่อนบอกว่าสำเร็จ
-        if (isDeviceUi()){
+        if (expectJoin){
           setMsg('บันทึกแล้ว — กำลังเชื่อมต่อ Wi-Fi…', false);
           var joined = await waitForWifiJoin(newSsid, 20000);
           saveBtn.disabled = false;
 
           if (!joined){
-            setMsg('บันทึกแล้ว แต่ยังเชื่อมต่อ "' + newSsid + '" ไม่ได้ — ตรวจรหัสผ่าน/สัญญาณ', true);
+            setMsg('บันทึกแล้ว แต่ยังเชื่อมต่อ "' + newSsid + '" ไม่ได้ — ตรวจรหัสผ่าน/สัญญาณ (ESP32 รับเฉพาะ 2.4 GHz)', true);
             eventLog('บันทึกแล้ว แต่เชื่อมต่อ Wi-Fi ไม่สำเร็จ');
+            await fetchDeviceStatus();
             applyWifiPanelStatus();
+            applyNetBanner();
             return;
           }
         }
 
         saveBtn.disabled = false;
+        await fetchDeviceStatus();
+        await fetchDeviceSettings();
         applyWifiPanelStatus();
+        applyNetBanner();
         render();
         eventLog('บันทึกการตั้งค่าแล้ว — Wi-Fi: ' + (DEVICE_STATUS.ssid || WIFI_CONFIG.ssid) +
                  ' · โมเดล AI: ' + AI_CONFIG.AI_MODEL);
-        setMsg(isDeviceUi()
-          ? '✓ บันทึกและเชื่อมต่อ Wi-Fi สำเร็จ'
-          : '✓ บันทึกค่าในเบราว์เซอร์แล้ว (โหมดพรีวิว)', false);
+        if (!isDeviceUi()){
+          setMsg('โหมดพรีวิว — ไม่มีกล่องให้บันทึกค่า', false);
+        } else if (expectJoin){
+          setMsg('✓ ต่อ "' + (DEVICE_STATUS.ssid || newSsid) + '" แล้ว — ยังใช้ PowerBox_AP ต่อได้ เน็ตวิ่งผ่านกล่อง', false);
+        } else {
+          setMsg('✓ บันทึกการตั้งค่าแล้ว', false);
+        }
         setTimeout(function(){
           closeSettings();
         }, 1200);
@@ -1419,6 +1597,8 @@
   // (render() ที่วิ่งทุก 1 วินาทีจะอ่าน DEVICE_STATUS ไปแสดงผล)
   fetchDeviceStatus().then(function(){ render(); });
   if (isDeviceUi()){
+    // ค่าตั้งค่าที่ไม่ใช่ความลับ (SSID / API URL / โมเดล) อ่านจาก NVS ของกล่อง
+    fetchDeviceSettings();
     setInterval(function(){ fetchDeviceStatus(); }, 5000);
   }
 
