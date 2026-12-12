@@ -58,7 +58,8 @@ also available at the board's LAN IP and at <http://powerbox.local>.
 | POST | `/api/chat` | Proxies the request body to `AI_BASE_URL` with `Authorization: Bearer <key>` |
 | POST | `/api/settings` | Stores Wi-Fi + AI settings in NVS and joins the Wi-Fi. Rejects an empty SSID with HTTP 400 so saved credentials are never wiped. Also accepts `apPassword` (8–63 chars; blank = keep). Blank `password` / `API_KEY` keeps the stored value (the browser never gets them back); `clearApiKey:true` removes the key. `reconnect:true` forces a join attempt even when nothing changed. Returns `{"ok":true,"wifi_changed":<bool>,"ap_restart":<bool>}` |
 | GET | `/api/settings` | Non-secret settings from NVS: `ssid`, `api_url`, `api_model`, plus `has_pass` / `has_api_key` / `ap_pass_set` flags. Passwords and keys are never returned |
-| GET | `/api/status` | Real state: `sta_up`, `sta_ssid` (only when connected), `sta_ip`, `rssi`, `configured`, `target_ssid`, `last_ok_ssid`, `retry_in_s`, `retry_paused`, `last_reason`, `sta_channel`, `ap_ip`, free heap, relay state `master` / `dc`, plus sharing state `napt`, `clients`, `upstream_dns` |
+| GET | `/api/status` | Real state: `sta_up`, `sta_ssid` (only when connected), `sta_ip`, `rssi`, `configured`, `target_ssid`, `last_ok_ssid`, `retry_in_s`, `retry_paused`, `last_reason`, `sta_channel`, `ap_ip`, free heap, relay state `master` / `dc`, plus sharing state `napt`, `clients`, `sse` (connected event-stream clients), `upstream_dns` |
+| GET | `:81/events` | **Server-Sent Events** stream of the same JSON as `/api/status`, pushed once per second and immediately on every relay change. Runs on its own `AsyncWebServer` so a blocking port-80 handler (`/api/chat` up to 45 s) cannot stall it. Send `Accept: text/event-stream` (browsers' `EventSource` does); the response carries `Access-Control-Allow-Origin: *` because the UI is served from port 80 |
 | GET | `/api/power` | Current relay state: `{"ok":true,"master":<bool>,"dc":<bool>,"out1":<bool>,"out2":<bool>}` |
 | GET | `/api/sensors` | Real ADC readings (`ac_v`, `dc_v`, `amp`, `amp_ac`, `amp_dc`, `bat`) plus raw mV (min/max/avg/pp per pin) and the active calibration factors — open this from a phone while tuning. `amp` follows `ACS_ON_DC_WIRE` (true on this box) |
 | GET/POST | `/api/sensors/recal` | Re-measures the ACS712 zero point and returns `{"ok":true,"acs_zero_v":<float>}`. GET is accepted so it can be triggered from a phone browser. The zero is the mean of ~400 ms of samples, so an *AC* load running during calibration averages out and does not skew it |
@@ -76,8 +77,26 @@ its own — see the note below.)
 
 ## Rebuild & re-upload
 
+The sketch needs two third-party libraries (installed once per build machine):
+
 ```powershell
 $cli = "$env:LOCALAPPDATA\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
+& $cli lib install "Async TCP"               # ESP32Async 3.6.1 (NOT "AsyncTCP" by dvarrel)
+& $cli lib install "ESP Async Web Server"    # ESP32Async 3.12.x
+```
+
+If the registry only offers the old `1.2.4-fork` build, install the tagged zip
+instead (`--zip-path` needs `library.enable_unsafe_install: true` in the
+arduino-cli config file):
+
+```powershell
+Invoke-WebRequest "https://github.com/ESP32Async/ESPAsyncWebServer/archive/refs/tags/v3.12.1.zip" -OutFile "$env:TEMP\eas.zip"
+& $cli --config-file $cfg lib install --zip-path "$env:TEMP\eas.zip"
+```
+
+Then build and upload:
+
+```powershell
 $fqbn = "esp32:esp32:esp32:PartitionScheme=huge_app"
 
 # after editing powerbox-control.html / powerbox-control.js:
@@ -88,7 +107,7 @@ py tools/embed_assets.py
 ```
 
 `huge_app` is used because the 3 MB app partition leaves plenty of room for the
-embedded UI. The sketch currently uses ~1.24 MB.
+embedded UI. The sketch currently uses ~1.33 MB.
 
 ## Notes / limitations
 
@@ -97,11 +116,22 @@ embedded UI. The sketch currently uses ~1.24 MB.
   made the page render blank until it timed out.
 - HTML/JS are served in 1 KB chunks (`sendProgmemPage`) instead of one large
   write, which avoids truncated pages on slow clients.
+- **Live updates:** the UI opens an `EventSource` at `http://<box>:81/events`
+  (SSE). The stream pushes the `/api/status` payload once per second and
+  immediately after every relay change, so several phones/tabs stay in sync
+  without polling. If the stream cannot be established (old browser, blocked
+  port, 3 failed reconnects) the UI falls back to polling `/api/status` every
+  5 s. A hidden tab closes the stream and reopens it when visible again.
+- The SSE server is a second, **asynchronous** server: it keeps running while
+  a blocking port-80 handler (`/api/chat`, Wi-Fi scan, recalibration) holds the
+  main loop. Keep that split in mind when adding endpoints — anything that
+  blocks for seconds belongs on port 80, not on the event stream.
 - TLS uses `setInsecure()` (no certificate pinning) — fine for a prototype,
   not for production.
 - `/api/chat` forwards the body as-is; the model is whatever the UI sent.
-- The UI's own `DEFAULT_AI_CONFIG` in `powerbox-control.js` still contains a
-  plaintext API key. Because it is in the repo, treat it as leaked and rotate it.
+- AI defaults are OpenCode Go (`https://opencode.ai/inference/go/openai/v1/chat/completions`,
+  model `deepseek-v4.1-flash`). No API key is stored in the repo: save the key
+  once in Settings and it lives in NVS only.
 - The setup AP and home Wi-Fi run in `WIFI_AP_STA` mode at the same time.
 - **AP stays joinable while the uplink is missing:** the core's own
   auto-reconnect is disabled and retries are driven by `loop()` only. Retries

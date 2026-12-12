@@ -26,6 +26,7 @@
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <ESPAsyncWebServer.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -122,7 +123,16 @@ const BattPoint BATT_CURVE[] = {
 const unsigned long SENSOR_INTERVAL_MS = 1000;
 const unsigned long SENSOR_LOG_INTERVAL_MS = 2000;
 
+// Live push channel (Server-Sent Events). It runs on its own asynchronous
+// server / port so it keeps streaming even while a blocking port-80 handler
+// (notably /api/chat, up to AI_TIMEOUT_MS) is holding loop(). The UI opens an
+// EventSource at http://<box>:81/events and only falls back to polling when
+// the stream cannot be established.
+const uint16_t SSE_PORT = 81;
+
 WebServer server(80);
+AsyncWebServer sseServer(SSE_PORT);
+AsyncEventSource sseEvents("/events");
 Preferences prefs;
 
 struct Config {
@@ -158,6 +168,7 @@ uint8_t apChannel();
 const String &joinSsid();
 const String &joinPass();
 void startStaJoin(bool useCache);
+void pushSseStatus();   // defined with the HTTP handlers, used by loop() hooks
 
 // Logical output state: true = relay commanded on. Output 2 is inverted in
 // hardware, so output2State == false means the master relay is energised and
@@ -373,6 +384,7 @@ void setOutput(int num, bool on) {
 void applyPower(bool masterOn, bool dcOn) {
   setOutput(2, !masterOn);  // master ON  -> Output 2 logical off -> power live
   setOutput(1, dcOn);
+  pushSseStatus();          // push the new relay state right away
 }
 
 /* ── Analog sensors ──────────────────────────────────────────────────── */
@@ -579,6 +591,7 @@ void sampleSensors() {
   prevMasterOn = masterOn;
 
   sensorReadOk = true;
+  pushSseStatus();   // once per second, after every value is updated
 }
 
 /* ── Internet sharing (AP clients get the STA uplink) ────────────────── */
@@ -647,9 +660,9 @@ void handleTest() {
               "</body>");
 }
 
-// Small diagnostic endpoint: confirms the web server is reachable and shows
-// whether the upstream link is up. Open http://192.168.4.1/api/status.
-void handleStatus() {
+// One JSON document shared by GET /api/status and the SSE stream, so both
+// channels always report exactly the same fields.
+void buildStatusJson(char *buf, size_t len) {
   bool staUp = (WiFi.status() == WL_CONNECTED);
   bool apBusy = (WiFi.softAPgetStationNum() > 0);
   // Seconds until the next automatic join attempt; -1 = none scheduled.
@@ -658,8 +671,7 @@ void handleStatus() {
     long due = (long)(lastWifiRetry + staRetryDelay) - (long)millis();
     retryIn = due > 0 ? (due + 999) / 1000 : 0;
   }
-  char buf[960];
-  snprintf(buf, sizeof(buf),
+  snprintf(buf, len,
            "{\"ap\":\"%s\",\"ap_ip\":\"%s\",\"sta_up\":%s,"
            "\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"rssi\":%d,"
            "\"configured\":%s,\"target_ssid\":\"%s\",\"heap\":%u,"
@@ -667,7 +679,7 @@ void handleStatus() {
            "\"last_reason\":%d,\"sta_channel\":%u,"
            "\"master\":%s,\"dc\":%s,"
            "\"ac_v\":%.1f,\"dc_v\":%.2f,\"amp\":%.2f,\"bat\":%d,"
-           "\"napt\":%s,\"clients\":%u,\"upstream_dns\":\"%s\"}",
+           "\"napt\":%s,\"clients\":%u,\"sse\":%u,\"upstream_dns\":\"%s\"}",
            AP_SSID_NAME,
            WiFi.softAPIP().toString().c_str(),
            staUp ? "true" : "false",
@@ -687,7 +699,24 @@ void handleStatus() {
            acVolts, dcVolts, amps, battPct,
            naptActive ? "true" : "false",
            (unsigned)WiFi.softAPgetStationNum(),
+           (unsigned)sseEvents.count(),
            naptActive ? shareDns.toString().c_str() : "");
+}
+
+// Send the current state to every connected SSE client. Only loop() calls
+// this (sensor tick + relay changes); AsyncEventSource does its own locking
+// and copies the payload, so it never blocks the caller.
+void pushSseStatus() {
+  static char buf[1024];
+  buildStatusJson(buf, sizeof(buf));
+  sseEvents.send(buf, "status", millis());
+}
+
+// Small diagnostic endpoint: confirms the web server is reachable and shows
+// whether the upstream link is up. Open http://192.168.4.1/api/status.
+void handleStatus() {
+  char buf[1024];
+  buildStatusJson(buf, sizeof(buf));
   sendJson(200, buf);
 }
 
@@ -1244,6 +1273,15 @@ void setup() {
 
   server.begin();
   Serial.println("[http] listening on port 80");
+
+  // Live push channel (SSE) on its own asynchronous server. Separate port keeps
+  // it independent from the blocking handlers on port 80, and DefaultHeaders is
+  // what gives the browser the CORS header for the cross-port EventSource.
+  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
+  sseServer.addHandler(&sseEvents);
+  sseServer.begin();
+  Serial.printf("[sse] listening on port %u\n", (unsigned)SSE_PORT);
+
   printNetworkInfo();
 }
 

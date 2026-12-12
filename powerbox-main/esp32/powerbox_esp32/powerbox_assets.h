@@ -1029,7 +1029,7 @@ static const char POWERBOX_HTML[] PROGMEM = R"PBHTML(<!DOCTYPE html>
               <span>API Base URL (OpenAI Compatible)</span>
               <button type="button" class="btn-mini" id="api-reset-default-btn" title="คืนค่าเริ่มต้น">คืนค่าเริ่มต้น</button>
             </label>
-            <input type="url" class="form-input mono" id="cfg-api-url" placeholder="https://api.tokenme.limited/api/v1/chat/completions" autocomplete="off">
+            <input type="url" class="form-input mono" id="cfg-api-url" placeholder="https://opencode.ai/inference/go/openai/v1/chat/completions" autocomplete="off">
           </div>
 
           <div class="form-group">
@@ -1048,9 +1048,9 @@ static const char POWERBOX_HTML[] PROGMEM = R"PBHTML(<!DOCTYPE html>
           <div class="form-group">
             <label class="form-label" for="cfg-api-model">
               <span>ชื่อโมเดล AI (Model ID)</span>
-              <span class="form-hint">เช่น google/gemma-4-31b-it</span>
+              <span class="form-hint">เช่น deepseek-v4.1-flash</span>
             </label>
-            <input type="text" class="form-input mono" id="cfg-api-model" placeholder="google/gemma-4-31b-it" autocomplete="off">
+            <input type="text" class="form-input mono" id="cfg-api-model" placeholder="deepseek-v4.1-flash" autocomplete="off">
           </div>
         </div>
       </div>
@@ -1097,9 +1097,10 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
 
   /* ── ตั้งค่า AI และ Wi-Fi สำหรับรันบน ESP32 / Browser โดยตรง ── */
   var DEFAULT_AI_CONFIG = {
-    API_KEY: 'tm_test_edjkKi9ig0sI_wQykQWYX-N4nev_WeLO7_iUz1XFXOkjKocLQofmzkWo',
-    AI_BASE_URL: 'https://api.tokenme.limited/api/v1/chat/completions',
-    AI_MODEL: 'google/gemma-4-31b-it'
+    // ไม่เก็บคีย์ใน repo — ใส่คีย์ในหน้า Settings แล้วมันจะถูกเก็บใน NVS ของกล่อง
+    API_KEY: '',
+    AI_BASE_URL: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+    AI_MODEL: 'deepseek-v4.1-flash'
   };
 
   var AI_CONFIG = {
@@ -1354,58 +1355,153 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
     return window.location.protocol !== 'file:' && window.location.port !== '5500';
   }
 
+  /* ── ช่องทางสดจากกล่อง (SSE) ─────────────────────────────────────────
+     กล่องเปิด EventSource ไว้ที่พอร์ต 81 (/events) แล้วดันสถานะมาเองทุก 1 วิ
+     ถ้าต่อไม่ได้ (เบราว์เซอร์เก่า / พอร์ตถูกบล็อก) จะถอยไป poll แบบเดิม */
+  var LIVE = { es: null, fails: 0, pollTimer: null, lastMsgAt: 0, pollMs: 5000, pauseUntil: 0 };
+
+  // ใช้ JSON ชุดเดียวกันทั้งจาก /api/status และจาก SSE — ห้ามเดาค่าเอง
+  function applyDeviceStatus(d){
+    DEVICE_STATUS.known = true;
+    DEVICE_STATUS.reachable = true;
+    DEVICE_STATUS.staUp = !!d.sta_up;
+    DEVICE_STATUS.ssid = d.sta_ssid || '';
+    DEVICE_STATUS.ip = d.sta_ip || '';
+    DEVICE_STATUS.rssi = (typeof d.rssi === 'number') ? d.rssi : 0;
+    DEVICE_STATUS.napt = !!d.napt;
+    DEVICE_STATUS.clients = (typeof d.clients === 'number') ? d.clients : 0;
+    DEVICE_STATUS.upstreamDns = d.upstream_dns || '';
+    DEVICE_STATUS.configured = !!d.configured;
+    DEVICE_STATUS.targetSsid = d.target_ssid || '';
+    DEVICE_STATUS.lastOkSsid = d.last_ok_ssid || '';
+    DEVICE_STATUS.retryInS = (typeof d.retry_in_s === 'number') ? d.retry_in_s : -1;
+    DEVICE_STATUS.retryPaused = !!d.retry_paused;
+    DEVICE_STATUS.lastReason = (typeof d.last_reason === 'number') ? d.last_reason : 0;
+    // สวิตช์จริงบนกล่อง — ใช้ sync ทุกเครื่องที่เปิดหน้านี้อยู่
+    // (ข้ามระหว่างที่เรากำลังส่งคำสั่ง เพื่อไม่ให้ค่าที่เพิ่งกดถูกทับ)
+    if (!DEVICE_STATUS.powerPending){
+      if (typeof d.master === 'boolean' && state.master !== d.master){
+        state.master = d.master;
+        refreshInstantTelemetry();
+        render();
+      }
+      if (typeof d.dc === 'boolean' && state.dc !== d.dc){
+        state.dc = d.dc;
+        refreshInstantTelemetry();
+        render();
+      }
+    }
+    // ค่าวัดจริงจาก ADC — ใช้แทนค่าจำลองทั้งหมดในโหมดอุปกรณ์
+    if (typeof d.ac_v === 'number') state.acV = d.ac_v;
+    if (typeof d.dc_v === 'number') state.dcV = d.dc_v;
+    if (typeof d.amp === 'number') state.totalA = d.amp;
+    if (typeof d.bat === 'number') state.bat = d.bat;   // -1 = ยังไม่รู้ %
+    // ถ้าต่ออยู่จริง ให้ใช้ SSID จริงของอุปกรณ์เป็นค่าตั้งต้นในฟอร์ม
+    if (DEVICE_STATUS.staUp && DEVICE_STATUS.ssid){
+      WIFI_CONFIG.ssid = DEVICE_STATUS.ssid;
+    } else if (!DEVICE_STATUS.staUp && d.target_ssid){
+      // ยังต่อไม่ติด แต่ ESP32 มี SSID ที่บันทึกไว้ — ใช้เป็นค่าเริ่มต้น
+      WIFI_CONFIG.ssid = d.target_ssid;
+    }
+    return DEVICE_STATUS;
+  }
+
+  function startPolling(){
+    if (LIVE.pollTimer) return;
+    LIVE.pollTimer = setInterval(function(){ fetchDeviceStatus(); }, LIVE.pollMs);
+  }
+
+  function stopPolling(){
+    if (!LIVE.pollTimer) return;
+    clearInterval(LIVE.pollTimer);
+    LIVE.pollTimer = null;
+  }
+
+  function connectLive(){
+    if (LIVE.es && LIVE.es.readyState !== 2) return;   // 2 = CLOSED
+    if (!isDeviceUi() || typeof window.EventSource !== 'function'){
+      startPolling();
+      return;
+    }
+    var es;
+    try {
+      es = new EventSource('http://' + window.location.hostname + ':81/events');
+    } catch (e){
+      startPolling();
+      return;
+    }
+    LIVE.es = es;
+    LIVE.lastMsgAt = Date.now();   // ตัวเช็ก "stream เงียบ" เริ่มนับตั้งแต่ตอนนี้
+
+    // เฟิร์มแวร์ส่งข้อมูลเป็น event ชื่อ "status" (sseEvents.send(..., "status", ...))
+    // ไม่ใช่ event ไม่มีชื่อ — es.onmessage จึงไม่เคยได้ข้อมูล ต้องดักทั้งสองแบบ
+    function onLiveData(ev){
+      LIVE.lastMsgAt = Date.now();
+      LIVE.fails = 0;
+      stopPolling();   // ทางสดกลับมาแล้ว ไม่ต้อง poll ซ้ำ
+      var d;
+      try { d = JSON.parse(ev.data); } catch (e){ return; }
+      applyDeviceStatus(d);
+      render();
+    }
+
+    es.onopen = function(){
+      if (LIVE.es !== es) return;
+      LIVE.fails = 0;
+      LIVE.lastMsgAt = Date.now();   // เริ่มนับเวลาสำหรับตัวเช็ก stream เงียบ
+      stopPolling();   // มีทางสดแล้ว ไม่ต้อง poll ซ้ำ
+    };
+    es.onmessage = onLiveData;                       // เผื่อส่งแบบไม่มีชื่อ
+    es.addEventListener('status', onLiveData);       // ชื่อที่เฟิร์มแวร์ใช้จริง
+    es.onerror = function(){
+      if (LIVE.es !== es) return;
+      // EventSource ลองต่อใหม่เองอยู่แล้ว — ใช้ poll สำรองเมื่อล้มติดกัน 3 ครั้ง
+      if (++LIVE.fails >= 3) startPolling();
+    };
+  }
+
+  function dropLive(){
+    if (LIVE.es){
+      try { LIVE.es.close(); } catch (e){}
+      LIVE.es = null;
+    }
+    stopPolling();
+  }
+
+  var FETCH_TIMEOUT_MS = 6000;   // ต้องปลด pending ให้ทันก่อนรอบ poll ถัดไป
+
   function fetchDeviceStatus(){
     if (!isDeviceUi() || DEVICE_STATUS.pending){
       return Promise.resolve(DEVICE_STATUS);
     }
     DEVICE_STATUS.pending = true;
-    return fetch('/api/status', { cache: 'no-store' })
+
+    // iPad/Safari ทิ้งคำขอค้างได้เงียบ ๆ บนซ็อกเก็ต keep-alive ที่ตายแล้ว
+    // (ไม่มี error ไม่มี timeout) ถ้าปล่อยไว้ pending จะค้าง true ตลอดกาล
+    // แล้ว poll ทุกครั้งหลังจากนั้นจะ return ทันที = หน้าจอแข็งจนกว่าจะรีโหลด
+    var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = 0;
+    var opts = { cache: 'no-store' };
+    if (ctrl){
+      opts.signal = ctrl.signal;
+      timer = setTimeout(function(){
+        try { ctrl.abort(); } catch (e){}
+      }, FETCH_TIMEOUT_MS);
+    }
+
+    function finish(st){
+      if (timer) { clearTimeout(timer); timer = 0; }
+      DEVICE_STATUS.pending = false;
+      return st;
+    }
+
+    return fetch('/api/status', opts)
       .then(function(res){
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       })
       .then(function(d){
-        DEVICE_STATUS.known = true;
-        DEVICE_STATUS.reachable = true;
-        DEVICE_STATUS.staUp = !!d.sta_up;
-        DEVICE_STATUS.ssid = d.sta_ssid || '';
-        DEVICE_STATUS.ip = d.sta_ip || '';
-        DEVICE_STATUS.rssi = (typeof d.rssi === 'number') ? d.rssi : 0;
-        DEVICE_STATUS.napt = !!d.napt;
-        DEVICE_STATUS.clients = (typeof d.clients === 'number') ? d.clients : 0;
-        DEVICE_STATUS.upstreamDns = d.upstream_dns || '';
-        DEVICE_STATUS.configured = !!d.configured;
-        DEVICE_STATUS.targetSsid = d.target_ssid || '';
-        DEVICE_STATUS.lastOkSsid = d.last_ok_ssid || '';
-        DEVICE_STATUS.retryInS = (typeof d.retry_in_s === 'number') ? d.retry_in_s : -1;
-        DEVICE_STATUS.retryPaused = !!d.retry_paused;
-        DEVICE_STATUS.lastReason = (typeof d.last_reason === 'number') ? d.last_reason : 0;
-        // สวิตช์จริงบนกล่อง — ใช้ sync ทุกเครื่องที่เปิดหน้านี้อยู่
-        // (ข้ามระหว่างที่เรากำลังส่งคำสั่ง เพื่อไม่ให้ค่าที่เพิ่งกดถูกทับ)
-        if (!DEVICE_STATUS.powerPending){
-          if (typeof d.master === 'boolean' && state.master !== d.master){
-            state.master = d.master;
-            refreshInstantTelemetry();
-            render();
-          }
-          if (typeof d.dc === 'boolean' && state.dc !== d.dc){
-            state.dc = d.dc;
-            refreshInstantTelemetry();
-            render();
-          }
-        }
-        // ค่าวัดจริงจาก ADC — ใช้แทนค่าจำลองทั้งหมดในโหมดอุปกรณ์
-        if (typeof d.ac_v === 'number') state.acV = d.ac_v;
-        if (typeof d.dc_v === 'number') state.dcV = d.dc_v;
-        if (typeof d.amp === 'number') state.totalA = d.amp;
-        if (typeof d.bat === 'number') state.bat = d.bat;   // -1 = ยังไม่รู้ %
-        // ถ้าต่ออยู่จริง ให้ใช้ SSID จริงของอุปกรณ์เป็นค่าตั้งต้นในฟอร์ม
-        if (DEVICE_STATUS.staUp && DEVICE_STATUS.ssid){
-          WIFI_CONFIG.ssid = DEVICE_STATUS.ssid;
-        } else if (!DEVICE_STATUS.staUp && d.target_ssid){
-          // ยังต่อไม่ติด แต่ ESP32 มี SSID ที่บันทึกไว้ — ใช้เป็นค่าเริ่มต้น
-          WIFI_CONFIG.ssid = d.target_ssid;
-        }
+        applyDeviceStatus(d);
         return DEVICE_STATUS;
       })
       .catch(function(){
@@ -1413,10 +1509,7 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
         DEVICE_STATUS.reachable = false;
         return DEVICE_STATUS;
       })
-      .then(function(st){
-        DEVICE_STATUS.pending = false;
-        return st;
-      });
+      .then(finish, finish);
   }
 
   function waitForWifiJoin(ssid, timeoutMs){
@@ -1533,6 +1626,15 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
     }
 
     checkSchedulesAndConditions();
+    // SSE เปิดอยู่แต่ไม่มีข้อมูลเกิน 15 วิ = กล่องหลุด (อย่าค้างค่าเก่าไว้)
+    // Safari/iPad อาจถือ connection ค้างไว้โดยไม่ยิง error เลย จึงต้องถอยไป
+    // poll เองตรงนี้ด้วย ไม่ใช่รอแต่ es.onerror
+    // ข้ามตอนกำลังรอ AI: /api/chat บล็อก loop() ได้ถึง ~60 วิ จึงไม่มีข้อมูลส่งมา
+    if (!LIVE.pauseUntil || Date.now() > LIVE.pauseUntil){
+      if (LIVE.es && LIVE.lastMsgAt && (Date.now() - LIVE.lastMsgAt) > 15000){
+        startPolling();
+      }
+    }
     render();
   }, 1000);
 
@@ -1962,6 +2064,9 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
     // 1. ถ้ารันอยู่บน ESP32 WebServer ที่มี endpoint /api/chat (ยิงผ่าน HTTPClient ของ ESP32 ไม่ติด CORS)
     if (window.location.protocol !== 'file:' && window.location.port !== '5500'){
       try {
+        // ระหว่างรอ AI เฟิร์มแวร์ push สถานะไม่ได้เลย (loop ถูกบล็อก)
+        // จึงหยุดตัวจับ "stream เงียบ" ไว้ก่อน ไม่งั้นจอจะขึ้นว่ากล่องหลุด
+        LIVE.pauseUntil = Date.now() + 70000;
         var espRes = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1980,6 +2085,8 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
         }
       } catch (_e){
         // ถ้าไม่มี /api/chat บนเซิร์ฟเวอร์ ให้ไปขั้นตอนถัดไป
+      } finally {
+        LIVE.pauseUntil = 0;
       }
     }
 
@@ -2672,13 +2779,22 @@ static const char POWERBOX_JS[] PROGMEM = R"PBJS((function(){
     }
   })();
 
-  // ดึงสถานะจริงจาก ESP32 ทันทีที่โหลดหน้า แล้วรีเฟรชทุก 5 วินาที
+  // ดึงสถานะจริงจาก ESP32 ทันทีที่โหลดหน้า แล้วเปิดช่องทางสด (SSE)
   // (render() ที่วิ่งทุก 1 วินาทีจะอ่าน DEVICE_STATUS ไปแสดงผล)
   fetchDeviceStatus().then(function(){ render(); });
   if (isDeviceUi()){
     // ค่าตั้งค่าที่ไม่ใช่ความลับ (SSID / API URL / โมเดล) อ่านจาก NVS ของกล่อง
     fetchDeviceSettings();
-    setInterval(function(){ fetchDeviceStatus(); }, 5000);
+    connectLive();   // ต่อไม่ได้ = ถอยไป poll เองใน connectLive()
+    // แท็บที่ซ่อนอยู่ไม่ต้องถือ stream ค้างไว้ — กลับมาแล้วค่อยต่อใหม่
+    document.addEventListener('visibilitychange', function(){
+      if (document.hidden){
+        dropLive();
+      } else {
+        fetchDeviceStatus().then(function(){ render(); });
+        connectLive();
+      }
+    });
   }
 
 })();

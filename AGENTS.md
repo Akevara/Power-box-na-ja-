@@ -41,8 +41,13 @@
   & $cli upload -p COM5 --fqbn $fqbn --input-dir esp32\build esp32\powerbox_esp32
   ```
 
-- `huge_app` is required: the sketch is ~1.25 MB and the default partition is
+- `huge_app` is required: the sketch is ~1.33 MB and the default partition is
   too small. Build output lives in `esp32\build\` and is git-ignored.
+- Two third-party libraries are required on the build machine (see
+  `esp32/README.md`): **`Async TCP` 3.6.1** and **`ESP Async Web Server`
+  3.12.x**, both by *ESP32Async*. Do not install the older `AsyncTCP` by
+  dvarrel or `ESP Async Web Server@1.2.4-fork`; they do not build with core
+  3.x.
 - Uploading preserves NVS (Wi-Fi + saved API settings). `-EraseFlash` wipes it;
   ask before using it.
 - Do not run `arduino-cli monitor` during upload. Verify success from `[adc]` /
@@ -57,14 +62,23 @@
   Telemetry is simulated there; do not expect real sensor values.
 - In device mode the UI must not invent sensor values. If `/api/status` fails it
   shows "cannot reach box" instead of fake data.
+- Device mode prefers the SSE stream at `http://<box>:81/events` (same JSON as
+  `/api/status`, ~1 Hz). Polling `/api/status` every 5 s is only the fallback
+  when `EventSource` cannot connect or fails 3 reconnects. A hidden tab closes
+  the stream and reopens it on `visibilitychange`.
+- The SSE server is a separate `AsyncWebServer`; the blocking handlers
+  (`/api/chat`, Wi-Fi scan, sensor recal) stay on the synchronous port-80
+  server so they cannot stall the stream.
 - Editing `powerbox-control.*` alone does not change what the board serves;
   regenerate assets and reflash.
 - `.env` is documentation only; no script or firmware reads it. Firmware
   defaults come from `secrets.h` (git-ignored, falling back to
   `secrets.example.h`), and values saved from the UI in NVS take priority.
   `secrets.h` is absent by default; don't create it unless asked.
-- `DEFAULT_AI_CONFIG` in the JS contains a real API key. Treat it as leaked and
-  don't add new secrets there.
+- AI defaults are OpenCode Go (`https://opencode.ai/inference/go/openai/v1/chat/completions`,
+  model `deepseek-v4.1-flash`). `DEFAULT_AI_CONFIG.API_KEY` is intentionally
+  empty — the key is entered in Settings and stored in the box's NVS; never
+  commit a key there.
 
 ## Firmware / hardware gotchas
 

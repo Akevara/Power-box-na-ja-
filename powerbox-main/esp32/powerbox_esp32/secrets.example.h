@@ -6,6 +6,6 @@
 // These are only *defaults*: anything saved from the web UI's Settings modal
 // is stored in NVS (Preferences) and takes priority over the values here.
 
-#define DEFAULT_API_URL "https://api.tokenme.limited/api/v1/chat/completions"
-#define DEFAULT_API_MODEL "google/gemma-4-31b-it"
+#define DEFAULT_API_URL "https://opencode.ai/inference/go/openai/v1/chat/completions"
+#define DEFAULT_API_MODEL "deepseek-v4.1-flash"
 #define DEFAULT_API_KEY ""
